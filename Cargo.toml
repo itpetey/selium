@@ -147,8 +147,8 @@ ring = { git = "https://github.com/briansmith/ring", rev = "840167e18e4fa837eb48
 # For engine work, keep the wasmtiny checkout side-by-side and switch these
 # two entries to the path patches below; a plain checkout must build without
 # a sibling checkout.
-wasmtiny = { git = "https://github.com/seliumlabs/wasmtiny", rev = "c9898aeacf65071e43dc05a9cfc42ad639d30fec" }
-wasmtiny-aotc = { git = "https://github.com/seliumlabs/wasmtiny", rev = "c9898aeacf65071e43dc05a9cfc42ad639d30fec" }
+wasmtiny = { git = "https://github.com/seliumlabs/wasmtiny", rev = "e7456fea1be7ebc5e2e02e0de9a2342a8a2077b5" }
+wasmtiny-aotc = { git = "https://github.com/seliumlabs/wasmtiny", rev = "e7456fea1be7ebc5e2e02e0de9a2342a8a2077b5" }
 # wasmtiny = { path = "../wasmtiny/crates/core" }
 # wasmtiny-aotc = { path = "../wasmtiny/crates/aotc" }
 web-time = { path = "vendor/web-time" }

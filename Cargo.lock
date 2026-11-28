@@ -2199,7 +2199,7 @@ dependencies = [
 [[package]]
 name = "wasmtiny"
 version = "0.1.0"
-source = "git+https://github.com/seliumlabs/wasmtiny?rev=c9898aeacf65071e43dc05a9cfc42ad639d30fec#c9898aeacf65071e43dc05a9cfc42ad639d30fec"
+source = "git+https://github.com/seliumlabs/wasmtiny?rev=e7456fea1be7ebc5e2e02e0de9a2342a8a2077b5#e7456fea1be7ebc5e2e02e0de9a2342a8a2077b5"
 dependencies = [
  "libc",
  "log",
@@ -2211,7 +2211,7 @@ dependencies = [
 [[package]]
 name = "wasmtiny-aotc"
 version = "0.1.0"
-source = "git+https://github.com/seliumlabs/wasmtiny?rev=c9898aeacf65071e43dc05a9cfc42ad639d30fec#c9898aeacf65071e43dc05a9cfc42ad639d30fec"
+source = "git+https://github.com/seliumlabs/wasmtiny?rev=e7456fea1be7ebc5e2e02e0de9a2342a8a2077b5#e7456fea1be7ebc5e2e02e0de9a2342a8a2077b5"
 dependencies = [
  "cranelift-codegen",
  "cranelift-entity",

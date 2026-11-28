@@ -145,6 +145,15 @@ The wasmtiny-side work is merged into wasmtiny `main` at revision
   fixture and test, atomic-notify tolerance test, WorkerFault panic-sentinel
   doc, `os_wake::wait` SUPPORTED debug-assert)
 - `c9898aea` — fuzz-workspace naming/corpus tidy
+- `5184fe89` — unsafe-allowlist resync for the wait/wake backends (the gate
+  had never run against the branch; the merge surfaced the drift)
+- `e7456fea` — destroy the `pthread_attr_t` in the Linux AOT trap setup; a
+  real glibc leak (152 + 32 bytes per thread installing the altstack) found
+  by the first nightly `aot_dispatch` dispatch run, with a regression seed
+
+The first nightly dispatch run failed on that leak and on the allowlist
+drift; both are fixed on `main`, and a fresh dispatch run verifies the lane
+end to end.
 
 Selium pins that merged revision in root `Cargo.toml` and `Cargo.lock`; the
 path patches are commented out again, so a plain checkout builds without a
@@ -152,14 +161,27 @@ sibling checkout.
 
 Still open:
 
-- 3.2 (cross-platform conformance): the Linux run is covered by wasmtiny's
+- 3.2 (cross-platform conformance): the Linux run is green on wasmtiny's
   main CI ("Run tests with platform wake emission"); Windows and FreeBSD
   have no CI runners in that repository, so their runs remain unverified
   (the CI workflow documents this gap itself). The conformance test skips
   correctly where `SUPPORTED` is false (macOS).
-- 5.3 (workflow-dispatch run): triggered; verify the run completes and
-  uploads artefacts.
-- 9.4 (full gate, spine pack, mt-demo): running.
+- 5.3 (workflow-dispatch run): verified — run 46110337698 (300 s per
+  target) completed and uploaded all six per-target artefacts. The first
+  dispatch found the glibc pthread-attr leak recorded above; the rerun
+  after the fix is the green one.
+- 9.4 (full gate, spine pack, mt-demo): the full gate ran against the
+  final pin (`e7456fea`) and every step passed except the flake-checked
+  ignored pack: `identity_spine`, `quic_spine`, and `multithreaded`
+  targets failed together in-pack. This is a **pre-existing, repo-wide
+  breakage, not a regression of this change**: selium `main`'s Gate job
+  has been failing on Linux since 2026-09-25 across unrelated commits
+  (7 consistently failing tests, including `cross_guest_wake`,
+  `https_spine`, and failure-injection tests this change never touches),
+  and the change-relevant proofs pass standalone — the golden spine and
+  `sdk_mt_demo_guest_runs_two_cpu_bound_tasks_in_parallel` (38 s) are
+  green. Closing 9.4 requires first fixing the ignored pack's
+  pre-existing liveness failures, tracked separately from this change.
 
 ## Workflow follow-up
 
