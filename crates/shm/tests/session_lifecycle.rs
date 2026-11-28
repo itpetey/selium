@@ -25,6 +25,11 @@ struct Ping(Vec<u8>);
 #[derive(Debug, Clone, PartialEq)]
 struct Pong(Vec<u8>);
 
+struct PendingRendezvous {
+    sent: Arc<Mutex<Option<u64>>>,
+    complete_send: bool,
+}
+
 impl FlatMsg for Ping {
     fn encode(value: &Self) -> Vec<u8> {
         value.0.clone()
@@ -45,11 +50,6 @@ impl FlatMsg for Pong {
     }
 }
 
-struct PendingRendezvous {
-    sent: Arc<Mutex<Option<u64>>>,
-    complete_send: bool,
-}
-
 impl Rendezvous for PendingRendezvous {
     async fn send(&self, shared_id: u64) -> selium_wire::error::Result<()> {
         *self
@@ -67,12 +67,6 @@ impl Rendezvous for PendingRendezvous {
     }
 }
 
-fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
-    let waker = std::task::Waker::noop();
-    let mut context = Context::from_waker(waker);
-    future.poll(&mut context)
-}
-
 fn attach_fails(shared_id: u64) -> bool {
     rpc::accept::<Ping, Pong>(IncomingConnection {
         client_process_id: 1,
@@ -86,6 +80,12 @@ fn live_regions() -> usize {
         .expect("region provider")
         .live_region_count()
         .expect("heap provider counts regions")
+}
+
+fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    future.poll(&mut context)
 }
 
 // scenario: connector-channel-forwarding/per-connection-region-lifecycle/reclamation-on-serving-guest-close

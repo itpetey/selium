@@ -28,11 +28,11 @@
 //! Detection, not configuration: there is no user-facing knob; see the
 //! `shared-page-fastpath` capability spec.
 
-const CUSTOM_SECTION: u8 = 0;
 const CODE_SECTION: u8 = 10;
+const CUSTOM_SECTION: u8 = 0;
 const EXPORT_SECTION: u8 = 7;
-const MEMORY_SECTION: u8 = 5;
 const IMPORT_SECTION: u8 = 2;
+const MEMORY_SECTION: u8 = 5;
 /// The worker entry export name a multithreaded guest module must carry.
 /// Presence selects multithreaded execution (dedicated worker pool); absence
 /// falls back to the single-worker cooperative reactor.
@@ -205,6 +205,41 @@ fn scan_code_section(payload: &[u8]) -> bool {
     payload.windows(2).any(|pair| pair == [0xFE, 0x00])
 }
 
+/// True when an export section payload declares the multithreaded worker
+/// entry export. Returns false on malformed input (the safe cooperative
+/// fallback).
+fn scan_export_section(payload: &[u8]) -> bool {
+    let mut cursor = SectionCursor {
+        bytes: payload,
+        pos: 0,
+    };
+    let Some(count) = cursor.read_leb_u32() else {
+        return false;
+    };
+    for _ in 0..count {
+        // Export name: LEB length + bytes.
+        let Some(name_len) = cursor.read_leb_u32() else {
+            return false;
+        };
+        let Some(name_start) = cursor.pos.checked_add(name_len as usize) else {
+            return false;
+        };
+        let Some(name) = cursor.bytes.get(cursor.pos..name_start) else {
+            return false;
+        };
+        if name == WORKER_ENTRY_EXPORT.as_bytes() {
+            return true;
+        }
+        cursor.pos = name_start;
+        // Export kind (1 byte) + index (LEB128).
+        cursor.pos += 1;
+        if cursor.read_leb_u32().is_none() {
+            return false;
+        }
+    }
+    false
+}
+
 /// True when the import section contains the exact hostcall request import.
 /// Parsing is deliberately bounded by the module bytes; malformed imports
 /// return false and are subsequently rejected by the engine validator.
@@ -263,41 +298,6 @@ fn scan_import_section(payload: &[u8]) -> bool {
             _ => false,
         };
         if !valid {
-            return false;
-        }
-    }
-    false
-}
-
-/// True when an export section payload declares the multithreaded worker
-/// entry export. Returns false on malformed input (the safe cooperative
-/// fallback).
-fn scan_export_section(payload: &[u8]) -> bool {
-    let mut cursor = SectionCursor {
-        bytes: payload,
-        pos: 0,
-    };
-    let Some(count) = cursor.read_leb_u32() else {
-        return false;
-    };
-    for _ in 0..count {
-        // Export name: LEB length + bytes.
-        let Some(name_len) = cursor.read_leb_u32() else {
-            return false;
-        };
-        let Some(name_start) = cursor.pos.checked_add(name_len as usize) else {
-            return false;
-        };
-        let Some(name) = cursor.bytes.get(cursor.pos..name_start) else {
-            return false;
-        };
-        if name == WORKER_ENTRY_EXPORT.as_bytes() {
-            return true;
-        }
-        cursor.pos = name_start;
-        // Export kind (1 byte) + index (LEB128).
-        cursor.pos += 1;
-        if cursor.read_leb_u32().is_none() {
             return false;
         }
     }

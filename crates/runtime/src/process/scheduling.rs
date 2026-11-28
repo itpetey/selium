@@ -1,15 +1,12 @@
 //! Guest polling, wakes, wait registration, and log drainage.
 
+use super::{fastpath::region_fast_path_active, metering::entrypoint_completed};
 use selium_abi::{ActivityEvent, ActivityKind, ProcessId, TaskId};
 use selium_service::FlatMsg;
 use tracing::debug;
 use wasmtiny::{WasmError, WasmValue, runtime::TrapCode};
 
-use crate::Runtime;
-use crate::hostcall::HostOperationState;
-
-use super::fastpath::region_fast_path_active;
-use super::metering::entrypoint_completed;
+use crate::{Runtime, hostcall::HostOperationState};
 
 impl Runtime {
     /// Returns all activity log events currently held by the kernel.

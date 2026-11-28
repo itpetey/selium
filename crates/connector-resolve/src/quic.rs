@@ -20,6 +20,10 @@ use selium_service::ResourceTarget;
 /// Shared handle to the SNI route resolver, cloned into each connection task.
 pub type ResolverHandle = Arc<tokio::sync::Mutex<RouteResolver>>;
 
+trait CachedRouteWatch: Send {
+    fn try_next(&mut self) -> Result<Option<RouteEvent>, GuestError>;
+}
+
 /// Resolves a QUIC server name (SNI) to a serving channel via discovery.
 pub struct RouteResolver {
     ctx: Option<Context>,
@@ -35,23 +39,7 @@ struct CachedRoute {
     watch: Option<Box<dyn CachedRouteWatch>>,
 }
 
-trait CachedRouteWatch: Send {
-    fn try_next(&mut self) -> Result<Option<RouteEvent>, GuestError>;
-}
-
-impl CachedRouteWatch for RouteWatch {
-    fn try_next(&mut self) -> Result<Option<RouteEvent>, GuestError> {
-        RouteWatch::try_next(self)
-    }
-}
-
 struct IdleWatch;
-
-impl CachedRouteWatch for IdleWatch {
-    fn try_next(&mut self) -> Result<Option<RouteEvent>, GuestError> {
-        Ok(None)
-    }
-}
 
 /// Route resolution failures.
 #[derive(Debug)]
@@ -244,6 +232,18 @@ impl RouteResolver {
                 Err(ResolveError::NotFound)
             }
         }
+    }
+}
+
+impl CachedRouteWatch for IdleWatch {
+    fn try_next(&mut self) -> Result<Option<RouteEvent>, GuestError> {
+        Ok(None)
+    }
+}
+
+impl CachedRouteWatch for RouteWatch {
+    fn try_next(&mut self) -> Result<Option<RouteEvent>, GuestError> {
+        RouteWatch::try_next(self)
     }
 }
 

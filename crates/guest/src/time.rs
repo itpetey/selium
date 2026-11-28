@@ -232,6 +232,22 @@ impl std::future::Future for Timer {
     }
 }
 
+impl Drop for Timer {
+    fn drop(&mut self) {
+        self.cancel_wait();
+    }
+}
+
+/// Returns the current wall-clock time as nanoseconds since the UNIX epoch.
+///
+/// This function issues a [`HostcallRequest::TimeNow`] hostcall.
+pub fn now() -> Result<u64> {
+    match hostcall_ready(HostcallRequest::TimeNow)? {
+        HostcallOutput::U64(nanos) => Ok(nanos),
+        _ => Err(GuestError::UnexpectedHostcallOutput),
+    }
+}
+
 /// The sleep a timer must still request to reach `deadline` from `now`, or
 /// `None` when the deadline has been reached.
 ///
@@ -251,22 +267,6 @@ fn remaining_sleep(now: Instant, deadline: Instant) -> Option<u64> {
 fn sleep_millis(remaining: Duration) -> u64 {
     let millis = remaining.as_nanos().div_ceil(1_000_000);
     u64::try_from(millis).unwrap_or(u64::MAX).max(1)
-}
-
-impl Drop for Timer {
-    fn drop(&mut self) {
-        self.cancel_wait();
-    }
-}
-
-/// Returns the current wall-clock time as nanoseconds since the UNIX epoch.
-///
-/// This function issues a [`HostcallRequest::TimeNow`] hostcall.
-pub fn now() -> Result<u64> {
-    match hostcall_ready(HostcallRequest::TimeNow)? {
-        HostcallOutput::U64(nanos) => Ok(nanos),
-        _ => Err(GuestError::UnexpectedHostcallOutput),
-    }
 }
 
 #[cfg(test)]

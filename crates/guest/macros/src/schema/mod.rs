@@ -5,6 +5,18 @@ use syn::{
     parse::Parser, parse_macro_input, spanned::Spanned,
 };
 
+use self::{
+    attrs::parse_string_expr,
+    classify::{collect_generic_params, data_enum_has_fields},
+    expand::{expand_data_enum, expand_enum, expand_struct},
+};
+
+mod attrs;
+mod classify;
+mod decode;
+mod encode;
+mod expand;
+
 #[derive(Clone)]
 enum FieldKind {
     /// `field: K` — direct generic type parameter.
@@ -154,13 +166,3 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             .into(),
     }
 }
-
-mod attrs;
-mod classify;
-mod decode;
-mod encode;
-mod expand;
-
-use self::attrs::parse_string_expr;
-use self::classify::{collect_generic_params, data_enum_has_fields};
-use self::expand::{expand_data_enum, expand_enum, expand_struct};

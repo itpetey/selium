@@ -14,6 +14,10 @@ use selium_client::{
 
 use crate::cli::{Cli, Command};
 
+/// Idle budget for one CLI connection, sized for the interpreted connector's
+/// handshake and for a control-plane reply that waits on guest scheduling.
+const CONNECTION_IDLE_TIMEOUT_MS: u32 = 300_000;
+
 /// Builds [`ConnectOptions`] from the connection flags: the bare bridge
 /// server name (the single per-platform bridge-server's root wire name), the
 /// trusted server root, and the client identity. The requestor's tenant is
@@ -58,10 +62,6 @@ pub fn build_connect_options(cli: &Cli) -> Result<ConnectOptions> {
         transport: Some(std::sync::Arc::new(transport)),
     })
 }
-
-/// Idle budget for one CLI connection, sized for the interpreted connector's
-/// handshake and for a control-plane reply that waits on guest scheduling.
-const CONNECTION_IDLE_TIMEOUT_MS: u32 = 300_000;
 
 /// Builds the typed control request for a parsed command.
 ///

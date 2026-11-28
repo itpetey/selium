@@ -42,6 +42,10 @@ pub(crate) type VolumeTenants = HashMap<(ProcessId, u64), String>;
 /// Wait registry keyed by (process_id, region_id).
 pub(crate) type WaitRegistry = HashMap<(ProcessId, u64), Vec<WaitEntry>>;
 
+/// Maximum wait for each background thread during shutdown. A thread wedged in
+/// guest execution is detached and accounted for rather than hanging Drop.
+pub(crate) const SHUTDOWN_JOIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Wait registry entry: (process_id, task_id, generation) for a region.
 /// When the host advances the generation on a region past a registered
 /// generation, the registered task is woken via the mailbox.
@@ -51,64 +55,6 @@ pub(crate) struct WaitEntry {
     pub(crate) task_id: TaskId,
     pub(crate) region_id: u64,
     pub(crate) generation: u64,
-}
-
-/// Zero-sized token whose strong count tracks embedder-owned runtime handles.
-#[derive(Debug)]
-struct RuntimeOwnership;
-
-/// Maximum wait for each background thread during shutdown. A thread wedged in
-/// guest execution is detached and accounted for rather than hanging Drop.
-pub(crate) const SHUTDOWN_JOIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Joins a finished thread, or detaches it after a bounded wait. `is_finished`
-/// avoids a bare join on a thread stuck in a non-cooperative guest or callback.
-pub(crate) fn join_bounded(handle: std::thread::JoinHandle<()>) {
-    let deadline = std::time::Instant::now() + SHUTDOWN_JOIN_BUDGET;
-    while !handle.is_finished() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    if handle.is_finished() {
-        drop(handle.join());
-    } else {
-        drop(handle);
-    }
-}
-
-/// Runtime coordinating guest execution, hostcalls, and kernel resources.
-///
-/// Clones made by an embedder share strong ownership of [`RuntimeState`].
-/// Background callbacks instead hold [`WeakRuntime`], so a detached wedged
-/// thread cannot keep the runtime or any of its state maps alive.
-#[derive(Clone)]
-pub struct Runtime {
-    /// External ownership token. Its final clone initiates shutdown from Drop.
-    ownership: Option<Arc<RuntimeOwnership>>,
-    state: Arc<RuntimeState>,
-}
-
-/// A non-owning runtime handle for host imports and background threads.
-#[derive(Clone)]
-pub(crate) struct WeakRuntime {
-    state: Weak<RuntimeState>,
-}
-
-impl WeakRuntime {
-    /// Upgrades only for the duration of one callback or bookkeeping pass.
-    pub(crate) fn upgrade(&self) -> Option<Runtime> {
-        self.state.upgrade().map(|state| Runtime {
-            ownership: None,
-            state,
-        })
-    }
-}
-
-impl std::ops::Deref for Runtime {
-    type Target = RuntimeState;
-
-    fn deref(&self) -> &Self::Target {
-        &self.state
-    }
 }
 
 /// Shared runtime state. Public only because it is `Runtime`'s `Deref` target;
@@ -255,6 +201,28 @@ pub struct RuntimeState {
     pub(crate) handed_off_sessions: Arc<Mutex<HashMap<ProcessId, Vec<u64>>>>,
     /// Test-only fault injection (see [`RuntimeFaults`]); off unless armed.
     pub(crate) faults: Arc<RuntimeFaults>,
+}
+
+/// Runtime coordinating guest execution, hostcalls, and kernel resources.
+///
+/// Clones made by an embedder share strong ownership of [`RuntimeState`].
+/// Background callbacks instead hold [`WeakRuntime`], so a detached wedged
+/// thread cannot keep the runtime or any of its state maps alive.
+#[derive(Clone)]
+pub struct Runtime {
+    /// External ownership token. Its final clone initiates shutdown from Drop.
+    ownership: Option<Arc<RuntimeOwnership>>,
+    state: Arc<RuntimeState>,
+}
+
+/// Zero-sized token whose strong count tracks embedder-owned runtime handles.
+#[derive(Debug)]
+struct RuntimeOwnership;
+
+/// A non-owning runtime handle for host imports and background threads.
+#[derive(Clone)]
+pub(crate) struct WeakRuntime {
+    state: Weak<RuntimeState>,
 }
 
 /// Process-local fault switches used by the failure-injection suite.
@@ -906,6 +874,14 @@ impl Runtime {
     }
 }
 
+impl std::ops::Deref for Runtime {
+    type Target = RuntimeState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
 impl Default for Runtime {
     fn default() -> Self {
         Self::new(Kernel::default())
@@ -921,6 +897,30 @@ impl Drop for Runtime {
         if final_external_handle {
             self.shutdown();
         }
+    }
+}
+
+impl WeakRuntime {
+    /// Upgrades only for the duration of one callback or bookkeeping pass.
+    pub(crate) fn upgrade(&self) -> Option<Runtime> {
+        self.state.upgrade().map(|state| Runtime {
+            ownership: None,
+            state,
+        })
+    }
+}
+
+/// Joins a finished thread, or detaches it after a bounded wait. `is_finished`
+/// avoids a bare join on a thread stuck in a non-cooperative guest or callback.
+pub(crate) fn join_bounded(handle: std::thread::JoinHandle<()>) {
+    let deadline = std::time::Instant::now() + SHUTDOWN_JOIN_BUDGET;
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    if handle.is_finished() {
+        drop(handle.join());
+    } else {
+        drop(handle);
     }
 }
 

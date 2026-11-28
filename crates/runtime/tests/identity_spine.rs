@@ -64,6 +64,7 @@ use spine_common::{
 
 mod common;
 mod spine_common;
+
 // scenario: selium-identity/user-certificate-lifecycle/issuing-a-user-cert-records-the-fingerprint
 // scenario: selium-cli/ephemeral-single-request-lifecycle/one-invocation-performs-one-request
 

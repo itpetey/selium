@@ -29,31 +29,39 @@ enum CreateFailure {
     SecondChannel,
 }
 
+/// Owns a freshly allocated parent region until both channels are usable.
+struct PendingRegion {
+    region: Option<Region>,
+}
+
+impl PendingRegion {
+    fn new(region: Region) -> Self {
+        Self {
+            region: Some(region),
+        }
+    }
+
+    fn finish(mut self) -> Region {
+        self.region
+            .take()
+            .expect("pending region is present until ownership transfers")
+    }
+}
+
+impl Drop for PendingRegion {
+    fn drop(&mut self) {
+        if let Some(region) = self.region.take() {
+            let shared_id = region.region_id();
+            drop(region);
+            drop(crate::free_region(shared_id));
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static CREATE_FAILURE: std::cell::Cell<Option<CreateFailure>> = const { std::cell::Cell::new(None) };
     static LAST_ALLOCATED_PARENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-fn inject_create_failure(stage: CreateFailure) -> Result<()> {
-    let failed = CREATE_FAILURE.with(|failure| {
-        if failure.get().is_some_and(|current| {
-            std::mem::discriminant(&current) == std::mem::discriminant(&stage)
-        }) {
-            failure.set(None);
-            true
-        } else {
-            false
-        }
-    });
-    if failed {
-        Err(selium_wire::error::Error::Guest(
-            "injected byte-channel creation failure".to_string(),
-        ))
-    } else {
-        Ok(())
-    }
 }
 
 /// Attaches to an existing two-ring region pair by parent `shared_id`.
@@ -106,35 +114,6 @@ pub fn channels_from_region(region: &Region) -> Result<(Channel, Channel)> {
     )?;
 
     Ok((channel_0, channel_1))
-}
-
-/// Owns a freshly allocated parent region until both channels are usable.
-struct PendingRegion {
-    region: Option<Region>,
-}
-
-impl PendingRegion {
-    fn new(region: Region) -> Self {
-        Self {
-            region: Some(region),
-        }
-    }
-
-    fn finish(mut self) -> Region {
-        self.region
-            .take()
-            .expect("pending region is present until ownership transfers")
-    }
-}
-
-impl Drop for PendingRegion {
-    fn drop(&mut self) {
-        if let Some(region) = self.region.take() {
-            let shared_id = region.region_id();
-            drop(region);
-            drop(crate::free_region(shared_id));
-        }
-    }
 }
 
 /// Creates a fresh two-ring region pair.
@@ -258,6 +237,27 @@ fn initialise_sub_channel(
     region.store_shared_capacity(capacity)?;
     let ring = RingBuf::wrap_region(region)?;
     Ok(Channel::from_ring(ring, ChannelBackpressure::Park))
+}
+
+#[cfg(test)]
+fn inject_create_failure(stage: CreateFailure) -> Result<()> {
+    let failed = CREATE_FAILURE.with(|failure| {
+        if failure.get().is_some_and(|current| {
+            std::mem::discriminant(&current) == std::mem::discriminant(&stage)
+        }) {
+            failure.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if failed {
+        Err(selium_wire::error::Error::Guest(
+            "injected byte-channel creation failure".to_string(),
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// Computes the number of WASM pages needed to hold `bytes`.

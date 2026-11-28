@@ -8,12 +8,12 @@
 
 use std::time::{Duration, Instant};
 
+use super::HostOperationState;
 use selium_abi::{
     AbiError, AbiErrorCode, AttachDeclarationScope, Capability, HostcallOutput, LocalResourceId,
     ProcessId, ResourceClass, ResourceIdentity, ResourceSelector, SharedResourceId,
 };
 
-use super::HostOperationState;
 use crate::{Runtime, error::kernel_error};
 
 impl Runtime {

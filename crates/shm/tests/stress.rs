@@ -25,6 +25,7 @@ fn make_channel(capacity: u64) -> Channel {
     )
     .expect("create channel")
 }
+
 // scenario: framed-io/framedread-type/no-frame-ready
 
 /// N writers on one Park channel. Each writer sends `FRAMES_PER_WRITER`

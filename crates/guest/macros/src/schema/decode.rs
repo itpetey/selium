@@ -1,9 +1,11 @@
-use super::classify::{
-    has_schema_codec, is_scalar_ident, nested_inner_of_field, option_inner, vec_inner,
-    vec_inner_of_field,
+use super::{
+    classify::{
+        has_schema_codec, is_scalar_ident, nested_inner_of_field, option_inner, vec_inner,
+        vec_inner_of_field,
+    },
+    expand::encoding_path,
+    *,
 };
-use super::expand::encoding_path;
-use super::*;
 
 /// Returns the decode expression for one variant field. Skipped fields decode
 /// to their `Default` value; required nested fields decode strictly.

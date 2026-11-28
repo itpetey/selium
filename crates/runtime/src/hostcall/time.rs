@@ -8,9 +8,9 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::HostOperationState;
 use selium_abi::{AbiError, AbiErrorCode, HostcallOutput, ProcessId};
 
-use super::HostOperationState;
 use crate::Runtime;
 
 impl Runtime {

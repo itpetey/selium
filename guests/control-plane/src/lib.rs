@@ -353,6 +353,20 @@ fn accept_delegated(
     }
 }
 
+/// Appends a record and completes its sync barrier.
+///
+/// The desired state a caller was told was accepted must survive a power
+/// cycle, so the acknowledgement boundary is append **and** sync: the store
+/// batches its own writes, and this call is what makes the record durable
+/// before the projection changes or the caller is told it succeeded.
+async fn append_durably(log: &DurableLog, payload: Vec<u8>) -> selium_guest::Result<()> {
+    let timestamp_ms = selium_guest::time::now().map(|nanos| nanos / 1_000_000)?;
+    log.append(timestamp_ms, Vec::new(), payload)
+        .await
+        .map(|_sequence| ())?;
+    log.sync().await
+}
+
 /// The typed refusal for a catalogue operation a session may not perform, or
 /// `None` when the session is admitted.
 ///
@@ -559,15 +573,6 @@ async fn handle_connection(
             }
         }
     }
-}
-
-/// Runs one projection mutation in the guest-wide commit lane.
-async fn serialised_mutation<R>(
-    lane: &tokio::sync::Mutex<()>,
-    mutation: impl std::future::Future<Output = R>,
-) -> R {
-    let _guard = lane.lock().await;
-    mutation.await
 }
 
 /// Handles one decoded control request, serialising the full commit critical
@@ -820,20 +825,6 @@ async fn handle_request_locked(
     }
 }
 
-/// Appends a record and completes its sync barrier.
-///
-/// The desired state a caller was told was accepted must survive a power
-/// cycle, so the acknowledgement boundary is append **and** sync: the store
-/// batches its own writes, and this call is what makes the record durable
-/// before the projection changes or the caller is told it succeeded.
-async fn append_durably(log: &DurableLog, payload: Vec<u8>) -> selium_guest::Result<()> {
-    let timestamp_ms = selium_guest::time::now().map(|nanos| nanos / 1_000_000)?;
-    log.append(timestamp_ms, Vec::new(), payload)
-        .await
-        .map(|_sequence| ())?;
-    log.sync().await
-}
-
 /// Appends a desired-state record to the durable log and applies it to the
 /// projection, keeping the store of record and the read model in step.
 async fn record(
@@ -879,6 +870,15 @@ fn refuse_session(shared_id: u64) {
             )
         }
     }
+}
+
+/// Runs one projection mutation in the guest-wide commit lane.
+async fn serialised_mutation<R>(
+    lane: &tokio::sync::Mutex<()>,
+    mutation: impl std::future::Future<Output = R>,
+) -> R {
+    let _guard = lane.lock().await;
+    mutation.await
 }
 
 /// The tenant label recorded on a desired-state record or manifest prefix for

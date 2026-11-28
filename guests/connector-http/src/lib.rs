@@ -38,6 +38,21 @@ pub mod pipeline;
 pub mod resolve;
 pub mod wire_out;
 
+/// Entrypoint for the HTTP connector system guest.
+///
+/// Receives a discovery `Context` handle for route resolution. The runtime
+/// wires this at bootstrap via the entrypoint args mechanism.
+///
+/// TLS certificates are loaded from the store's blob storage at startup. The
+/// connector fails loudly if certificate material is missing or invalid, and
+/// never serves plaintext HTTP on the TLS listener.
+/// Each accepted connection is handled by its own task: TLS handshake, then
+/// the windowed forwarding pipeline. Connections are served concurrently;
+/// one slow (or parked-on-backpressure) connection never blocks the others.
+/// The listener used when no address is supplied at bootstrap. Port 443 is
+/// the conventional HTTPS port; a deployment that cannot bind a privileged
+/// port supplies an explicit address instead (pointer entrypoint argument).
+const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:443";
 /// Manifest name for the certificate chain PEM.
 const TLS_CERT_MANIFEST: &str = "cert-pem";
 /// Manifest name for the private key PEM.
@@ -97,22 +112,6 @@ unsafe extern "Rust" fn __getrandom_v03_custom(
     }
     Ok(())
 }
-
-/// Entrypoint for the HTTP connector system guest.
-///
-/// Receives a discovery `Context` handle for route resolution. The runtime
-/// wires this at bootstrap via the entrypoint args mechanism.
-///
-/// TLS certificates are loaded from the store's blob storage at startup. The
-/// connector fails loudly if certificate material is missing or invalid, and
-/// never serves plaintext HTTP on the TLS listener.
-/// Each accepted connection is handled by its own task: TLS handshake, then
-/// the windowed forwarding pipeline. Connections are served concurrently;
-/// one slow (or parked-on-backpressure) connection never blocks the others.
-/// The listener used when no address is supplied at bootstrap. Port 443 is
-/// the conventional HTTPS port; a deployment that cannot bind a privileged
-/// port supplies an explicit address instead (pointer entrypoint argument).
-const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:443";
 
 #[entrypoint]
 async fn connector_http(mut ctx: Context, listen_addr: (u64, u64)) -> anyhow::Result<()> {

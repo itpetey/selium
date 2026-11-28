@@ -1,7 +1,8 @@
 //! Resource descriptors shared by hostcall requests and outputs.
 
-use crate::{LocalResourceId, SharedResourceId};
 use rkyv::{Archive, Deserialize, Serialize};
+
+use crate::{LocalResourceId, SharedResourceId};
 
 /// Descriptor for an allocated shared memory region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]

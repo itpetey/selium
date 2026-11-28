@@ -14,6 +14,25 @@ static MAILBOX_ZEROED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// can be slept through indefinitely.
 const PARK_TIMEOUT_NANOS: u64 = 250_000_000;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[derive(Default)]
+pub(crate) struct NativeHostcallScript {
+    pub immediate_failure: Option<selium_abi::AbiError>,
+    pub next_operation: Option<u64>,
+    pub time: std::collections::VecDeque<selium_abi::CompletionState>,
+    pub sleep: std::collections::VecDeque<std::collections::VecDeque<selium_abi::CompletionState>>,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[derive(Default)]
+struct NativeHostcallState {
+    script: Option<NativeHostcallScript>,
+    operations:
+        std::collections::HashMap<u64, std::collections::VecDeque<selium_abi::CompletionState>>,
+    dropped: Vec<u64>,
+    next_operation: u64,
+}
+
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "selium")]
 unsafe extern "C" {
@@ -31,6 +50,15 @@ unsafe extern "C" {
     pub(crate) fn selium_hostcall_drop(operation_id: u64) -> u32;
     #[link_name = "mailbox_register"]
     fn selium_mailbox_register(mailbox_ptr: *mut u8, mailbox_len: usize);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static NATIVE_HOSTCALLS: std::cell::RefCell<NativeHostcallState> =
+        std::cell::RefCell::new(NativeHostcallState {
+            next_operation: 1,
+            ..NativeHostcallState::default()
+        });
 }
 
 /// Returns the current guest process id assigned by the host.
@@ -62,56 +90,29 @@ pub(crate) fn bump_wake_word() -> u32 {
     unsafe { (*cell).fetch_add(1, std::sync::atomic::Ordering::Release) }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn clear_native_hostcall_script() {
+    NATIVE_HOSTCALLS.with(|state| {
+        let mut state = state.borrow_mut();
+        state.operations.clear();
+        state.dropped.clear();
+        state.script = None;
+    });
+}
+
 pub(crate) fn drain_mailbox() {
     drain_mailbox_with(|| {});
 }
 
-fn drain_mailbox_with(on_before_flag_clear: impl FnOnce()) {
-    // SAFETY: The mailbox is a static mutable array. Ring access is
-    // serialised against the host by the head/tail handshake (the host is the
-    // single producer) and against the guest's workers by the executor's
-    // `mailbox_lock` (single consumer: at most one worker drains at a time).
-    //
-    // Correctness rests on the ring *indices*, never on the advisory flag: a
-    // host enqueue that lands after this consumer's `tail` read advances
-    // `tail` past `head`, but its flag set can be lost to the consumer's flag
-    // clear. Gating the drain (or the pending check) on the flag would strand
-    // that entry until the next unrelated wake; `head != tail` cannot.
-    let head_ptr = unsafe { mailbox_cell(selium_abi::mailbox::HEAD_OFFSET) };
-    // SAFETY: `head_ptr` points to a valid AtomicU32 within the mailbox.
-    let mut head = unsafe { (*head_ptr).load(std::sync::atomic::Ordering::Acquire) };
-
-    // SAFETY: Same mailbox serialisation as above.
-    let tail_ptr = unsafe { mailbox_cell(selium_abi::mailbox::TAIL_OFFSET) };
-    // SAFETY: Same mailbox serialisation as above.
-    let tail = unsafe { (*tail_ptr).load(std::sync::atomic::Ordering::Acquire) };
-
-    if head == tail {
-        return;
-    }
-
-    while head != tail {
-        let slot = selium_abi::mailbox::RING_OFFSET
-            + (head as usize % selium_abi::mailbox::CAPACITY) * selium_abi::mailbox::SLOT_SIZE;
-        // SAFETY: `slot` has been bounds-checked against the mailbox capacity.
-        let slot_ptr = unsafe { mailbox_cell(slot) };
-        // SAFETY: `slot_ptr` points to a valid AtomicU32 within the mailbox.
-        let task_id = unsafe { (*slot_ptr).load(std::sync::atomic::Ordering::Relaxed) };
-        wake_task(task_id);
-        head = head.wrapping_add(1);
-    }
-    // SAFETY: Same mailbox serialisation as above.
-    let head_ptr = unsafe { mailbox_cell(selium_abi::mailbox::HEAD_OFFSET) };
-    // SAFETY: Same mailbox serialisation as above.
-    unsafe { (*head_ptr).store(head, std::sync::atomic::Ordering::Release) };
-    on_before_flag_clear();
-
-    // Advisory only: the producer sets the flag on enqueue; clearing it here
-    // keeps it a rough "ring drained" hint. Nothing gates on it (see above).
-    // SAFETY: Same mailbox serialisation as above.
-    let flag_ptr = unsafe { mailbox_cell(selium_abi::mailbox::FLAG_OFFSET) };
-    // SAFETY: Same mailbox serialisation as above.
-    unsafe { (*flag_ptr).store(0, std::sync::atomic::Ordering::Release) };
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn install_native_hostcall_script(script: NativeHostcallScript) {
+    NATIVE_HOSTCALLS.with(|state| {
+        let mut state = state.borrow_mut();
+        state.operations.clear();
+        state.dropped.clear();
+        state.next_operation = script.next_operation.unwrap_or(1);
+        state.script = Some(script);
+    });
 }
 
 /// Returns whether the host has queued mailbox wakes (the ring holds unread
@@ -135,12 +136,14 @@ pub(crate) fn mailbox_has_pending() -> bool {
     ring_has_pending(head, tail)
 }
 
-/// Pending-wake rule: the ring holds unread entries exactly when the atomic
-/// indices differ. The advisory flag is deliberately not consulted: an
-/// enqueue that races a drain can set it before the consumer clears it, and a
-/// gate that trusted the flag would strand that wake.
-fn ring_has_pending(head: u32, tail: u32) -> bool {
-    head != tail
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn native_hostcall_drops() -> Vec<u64> {
+    NATIVE_HOSTCALLS.with(|state| state.borrow().dropped.clone())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn native_hostcall_live_operations() -> usize {
+    NATIVE_HOSTCALLS.with(|state| state.borrow().operations.len())
 }
 
 /// Notifies one worker parked on the shared wake word.
@@ -264,109 +267,6 @@ pub(crate) fn register_mailbox() {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[derive(Default)]
-pub(crate) struct NativeHostcallScript {
-    pub immediate_failure: Option<selium_abi::AbiError>,
-    pub next_operation: Option<u64>,
-    pub time: std::collections::VecDeque<selium_abi::CompletionState>,
-    pub sleep: std::collections::VecDeque<std::collections::VecDeque<selium_abi::CompletionState>>,
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[derive(Default)]
-struct NativeHostcallState {
-    script: Option<NativeHostcallScript>,
-    operations:
-        std::collections::HashMap<u64, std::collections::VecDeque<selium_abi::CompletionState>>,
-    dropped: Vec<u64>,
-    next_operation: u64,
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-thread_local! {
-    static NATIVE_HOSTCALLS: std::cell::RefCell<NativeHostcallState> =
-        std::cell::RefCell::new(NativeHostcallState {
-            next_operation: 1,
-            ..NativeHostcallState::default()
-        });
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) fn install_native_hostcall_script(script: NativeHostcallScript) {
-    NATIVE_HOSTCALLS.with(|state| {
-        let mut state = state.borrow_mut();
-        state.operations.clear();
-        state.dropped.clear();
-        state.next_operation = script.next_operation.unwrap_or(1);
-        state.script = Some(script);
-    });
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) fn clear_native_hostcall_script() {
-    NATIVE_HOSTCALLS.with(|state| {
-        let mut state = state.borrow_mut();
-        state.operations.clear();
-        state.dropped.clear();
-        state.script = None;
-    });
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) fn native_hostcall_drops() -> Vec<u64> {
-    NATIVE_HOSTCALLS.with(|state| state.borrow().dropped.clone())
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) fn native_hostcall_live_operations() -> usize {
-    NATIVE_HOSTCALLS.with(|state| state.borrow().operations.len())
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-fn native_create(request_ptr: *const u8, request_len: usize) -> u64 {
-    NATIVE_HOSTCALLS.with(|state| {
-        let mut state = state.borrow_mut();
-        let operation_id = state.next_operation;
-        state.next_operation = operation_id.checked_add(1).unwrap_or(1);
-        let Some(script) = state.script.as_mut() else {
-            return 0;
-        };
-        if operation_id == 0 {
-            return 0;
-        }
-        if let Some(error) = script.immediate_failure.take() {
-            state.operations.insert(
-                operation_id,
-                std::collections::VecDeque::from([selium_abi::CompletionState::Failed(error)]),
-            );
-            return operation_id;
-        }
-
-        // SAFETY: the hostcall module passes a live encoded request for this call.
-        let bytes = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
-        let Ok(payload) = selium_abi::hostcall_request_payload(bytes) else {
-            return 0;
-        };
-        let Ok(envelope) = selium_abi::decode_rkyv::<selium_abi::HostcallEnvelope>(payload) else {
-            return 0;
-        };
-        let completions = match envelope.request {
-            selium_abi::HostcallRequest::TimeMonotonic => script
-                .time
-                .pop_front()
-                .map(|completion| std::collections::VecDeque::from([completion])),
-            selium_abi::HostcallRequest::Sleep { .. } => script.sleep.pop_front(),
-            _ => None,
-        };
-        let Some(completions) = completions else {
-            return 0;
-        };
-        state.operations.insert(operation_id, completions);
-        operation_id
-    })
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) unsafe fn selium_hostcall_create(request_ptr: *const u8, request_len: usize) -> u64 {
     #[cfg(test)]
@@ -469,6 +369,54 @@ pub(crate) fn wake_word_value() -> u32 {
     unsafe { (*cell).load(std::sync::atomic::Ordering::Acquire) }
 }
 
+fn drain_mailbox_with(on_before_flag_clear: impl FnOnce()) {
+    // SAFETY: The mailbox is a static mutable array. Ring access is
+    // serialised against the host by the head/tail handshake (the host is the
+    // single producer) and against the guest's workers by the executor's
+    // `mailbox_lock` (single consumer: at most one worker drains at a time).
+    //
+    // Correctness rests on the ring *indices*, never on the advisory flag: a
+    // host enqueue that lands after this consumer's `tail` read advances
+    // `tail` past `head`, but its flag set can be lost to the consumer's flag
+    // clear. Gating the drain (or the pending check) on the flag would strand
+    // that entry until the next unrelated wake; `head != tail` cannot.
+    let head_ptr = unsafe { mailbox_cell(selium_abi::mailbox::HEAD_OFFSET) };
+    // SAFETY: `head_ptr` points to a valid AtomicU32 within the mailbox.
+    let mut head = unsafe { (*head_ptr).load(std::sync::atomic::Ordering::Acquire) };
+
+    // SAFETY: Same mailbox serialisation as above.
+    let tail_ptr = unsafe { mailbox_cell(selium_abi::mailbox::TAIL_OFFSET) };
+    // SAFETY: Same mailbox serialisation as above.
+    let tail = unsafe { (*tail_ptr).load(std::sync::atomic::Ordering::Acquire) };
+
+    if head == tail {
+        return;
+    }
+
+    while head != tail {
+        let slot = selium_abi::mailbox::RING_OFFSET
+            + (head as usize % selium_abi::mailbox::CAPACITY) * selium_abi::mailbox::SLOT_SIZE;
+        // SAFETY: `slot` has been bounds-checked against the mailbox capacity.
+        let slot_ptr = unsafe { mailbox_cell(slot) };
+        // SAFETY: `slot_ptr` points to a valid AtomicU32 within the mailbox.
+        let task_id = unsafe { (*slot_ptr).load(std::sync::atomic::Ordering::Relaxed) };
+        wake_task(task_id);
+        head = head.wrapping_add(1);
+    }
+    // SAFETY: Same mailbox serialisation as above.
+    let head_ptr = unsafe { mailbox_cell(selium_abi::mailbox::HEAD_OFFSET) };
+    // SAFETY: Same mailbox serialisation as above.
+    unsafe { (*head_ptr).store(head, std::sync::atomic::Ordering::Release) };
+    on_before_flag_clear();
+
+    // Advisory only: the producer sets the flag on enqueue; clearing it here
+    // keeps it a rough "ring drained" hint. Nothing gates on it (see above).
+    // SAFETY: Same mailbox serialisation as above.
+    let flag_ptr = unsafe { mailbox_cell(selium_abi::mailbox::FLAG_OFFSET) };
+    // SAFETY: Same mailbox serialisation as above.
+    unsafe { (*flag_ptr).store(0, std::sync::atomic::Ordering::Release) };
+}
+
 fn mailbox_base() -> *mut u8 {
     core::ptr::addr_of_mut!(MAILBOX).cast::<u8>()
 }
@@ -480,6 +428,58 @@ unsafe fn mailbox_cell(offset: usize) -> *mut core::sync::atomic::AtomicU32 {
             .add(offset)
             .cast::<core::sync::atomic::AtomicU32>()
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn native_create(request_ptr: *const u8, request_len: usize) -> u64 {
+    NATIVE_HOSTCALLS.with(|state| {
+        let mut state = state.borrow_mut();
+        let operation_id = state.next_operation;
+        state.next_operation = operation_id.checked_add(1).unwrap_or(1);
+        let Some(script) = state.script.as_mut() else {
+            return 0;
+        };
+        if operation_id == 0 {
+            return 0;
+        }
+        if let Some(error) = script.immediate_failure.take() {
+            state.operations.insert(
+                operation_id,
+                std::collections::VecDeque::from([selium_abi::CompletionState::Failed(error)]),
+            );
+            return operation_id;
+        }
+
+        // SAFETY: the hostcall module passes a live encoded request for this call.
+        let bytes = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
+        let Ok(payload) = selium_abi::hostcall_request_payload(bytes) else {
+            return 0;
+        };
+        let Ok(envelope) = selium_abi::decode_rkyv::<selium_abi::HostcallEnvelope>(payload) else {
+            return 0;
+        };
+        let completions = match envelope.request {
+            selium_abi::HostcallRequest::TimeMonotonic => script
+                .time
+                .pop_front()
+                .map(|completion| std::collections::VecDeque::from([completion])),
+            selium_abi::HostcallRequest::Sleep { .. } => script.sleep.pop_front(),
+            _ => None,
+        };
+        let Some(completions) = completions else {
+            return 0;
+        };
+        state.operations.insert(operation_id, completions);
+        operation_id
+    })
+}
+
+/// Pending-wake rule: the ring holds unread entries exactly when the atomic
+/// indices differ. The advisory flag is deliberately not consulted: an
+/// enqueue that races a drain can set it before the consumer clears it, and a
+/// gate that trusted the flag would strand that wake.
+fn ring_has_pending(head: u32, tail: u32) -> bool {
+    head != tail
 }
 
 #[cfg(not(target_arch = "wasm32"))]

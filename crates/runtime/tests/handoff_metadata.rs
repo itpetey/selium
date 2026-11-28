@@ -28,6 +28,7 @@ fn backpressure_queue_grants() -> Vec<CapabilityGrant> {
         ),
     ]
 }
+
 // scenario: resource-handshake/connection-identity/server-receives-client-identity
 // scenario: resource-handshake/handoff-metadata/metadata-delivered
 
@@ -96,6 +97,7 @@ fn handoff_metadata_delivered() {
     assert_eq!(value, 42);
     assert_eq!(received, metadata, "metadata must survive the handoff");
 }
+
 // scenario: resource-handshake/handoff-metadata/no-metadata
 
 /// A sender enqueues a connection without metadata; the receiver sees an

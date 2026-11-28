@@ -242,6 +242,7 @@ fn drain_feed(subscriber: &mut Subscriber<DiscoveryRequest, ShmTransport>) -> Fe
     }
     events
 }
+
 // scenario: selium-abi/resource-authority-hostcall/root-minted-resource-reports-the-root-tenant
 // scenario: selium-abi/resource-authority-hostcall/authority-survives-projection-lag
 // scenario: selium-abi/expected-claims-and-process-list/expected-claims-are-visible-to-the-owner

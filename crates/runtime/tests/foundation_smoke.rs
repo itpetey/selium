@@ -104,6 +104,7 @@ fn an_owner_push_authorisation_admits_exactly_the_named_peer() {
         "an authorisation names one peer; nobody else gains a basis"
     );
 }
+
 // scenario: guest-networking/guest-tcp-listener/each-connection-is-a-hot-attached-region
 
 /// Task 4.2 & 3.1: Concurrent connections use distinct regions; all reclaim
@@ -431,6 +432,7 @@ fn owner_declares_and_records_resolve(
         "a resolve recording under a live declaration must be accepted"
     );
 }
+
 // scenario: capability-enforcement/owner-scoped-resource-handoff/role-confers-nothing
 // scenario: selium-abi/owner-scoped-attach-authorisation/non-owner-caller-is-denied
 // scenario: selium-abi/owner-declared-resolvable-attach/declaration-scope-enforced
@@ -597,6 +599,7 @@ fn owner_scoped_attach_authorisation() {
         CompletionState::Ready(_)
     ));
 }
+
 // scenario: resource-handshake/queue-attach-authorisation/discovery-resolved-attach-permitted
 // scenario: resource-handshake/queue-attach-authorisation/owner-attach-always-permitted
 
@@ -914,6 +917,7 @@ fn spawn_guest(
         .expect("bootstrap guest");
     report.guests[0].process_id
 }
+
 // scenario: resource-handshake/host-mediated-connection-queue-resourcesender-resourcelistener/client-sends-connection-request-via-resourcesender
 // scenario: resource-handshake/host-mediated-connection-queue-resourcesender-resourcelistener/server-accepts-connection-via-resourcelistener
 // scenario: resource-handshake/queue-attach-authorisation/ungranted-attach-denied

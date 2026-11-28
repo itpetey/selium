@@ -74,40 +74,6 @@ impl MessageTransport for TransportState {
     }
 }
 
-fn transport(pend_first_flush: bool, fail_second_flush: bool) -> TransportState {
-    TransportState {
-        written: Arc::new(Mutex::new(Vec::new())),
-        flushes: Arc::new(AtomicUsize::new(0)),
-        pend_first_flush,
-        fail_second_flush,
-    }
-}
-
-fn poll_once<F: std::future::Future>(future: Pin<&mut F>) -> Poll<F::Output> {
-    let waker = std::task::Waker::noop();
-    let mut context = Context::from_waker(waker);
-    future.poll(&mut context)
-}
-
-fn frames(written: &[u8]) -> Vec<(u32, Vec<u8>)> {
-    let mut frames = Vec::new();
-    let mut pos = 0;
-    while pos < written.len() {
-        let header =
-            FrameHeader::decode(written.get(pos..).expect("header offset")).expect("header");
-        let end = pos + FrameHeader::ENCODED_SIZE + header.len as usize;
-        frames.push((
-            header.tag,
-            written
-                .get(pos + FrameHeader::ENCODED_SIZE..end)
-                .expect("payload slice")
-                .to_vec(),
-        ));
-        pos = end;
-    }
-    frames
-}
-
 // scenario: framed-io/framed-write-acknowledges-its-own-payload/new-payload-follows-interrupted-write
 #[tokio::test]
 async fn cancelled_flush_does_not_acknowledge_a_new_payload() {
@@ -136,6 +102,49 @@ async fn cancelled_flush_does_not_acknowledge_a_new_payload() {
     );
 }
 
+// scenario: framed-io/framed-write-acknowledges-its-own-payload/flush-fails-after-interruption
+#[tokio::test]
+async fn failed_older_flush_is_reported_and_the_new_payload_is_not_sent() {
+    let state = transport(true, true);
+    let written = Arc::clone(&state.written);
+    let mut framed = FramedWrite::new(state);
+
+    let mut first = Box::pin(framed.write_frame_with_flags_async("old".as_bytes(), 1, 0));
+    assert!(poll_once(first.as_mut()).is_pending());
+    drop(first);
+
+    let mut second = Box::pin(framed.write_frame_with_flags_async("new".as_bytes(), 2, 0));
+    assert!(matches!(poll_once(second.as_mut()), Poll::Ready(Err(_))));
+
+    let frames = frames(&written.lock().expect("written"));
+    assert_eq!(frames, vec![(1, b"old".to_vec())]);
+}
+
+fn frames(written: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    let mut frames = Vec::new();
+    let mut pos = 0;
+    while pos < written.len() {
+        let header =
+            FrameHeader::decode(written.get(pos..).expect("header offset")).expect("header");
+        let end = pos + FrameHeader::ENCODED_SIZE + header.len as usize;
+        frames.push((
+            header.tag,
+            written
+                .get(pos + FrameHeader::ENCODED_SIZE..end)
+                .expect("payload slice")
+                .to_vec(),
+        ));
+        pos = end;
+    }
+    frames
+}
+
+fn poll_once<F: std::future::Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    future.poll(&mut context)
+}
+
 #[tokio::test]
 async fn retrying_the_same_payload_does_not_duplicate_it() {
     let state = transport(true, false);
@@ -158,20 +167,11 @@ async fn retrying_the_same_payload_does_not_duplicate_it() {
     );
 }
 
-// scenario: framed-io/framed-write-acknowledges-its-own-payload/flush-fails-after-interruption
-#[tokio::test]
-async fn failed_older_flush_is_reported_and_the_new_payload_is_not_sent() {
-    let state = transport(true, true);
-    let written = Arc::clone(&state.written);
-    let mut framed = FramedWrite::new(state);
-
-    let mut first = Box::pin(framed.write_frame_with_flags_async("old".as_bytes(), 1, 0));
-    assert!(poll_once(first.as_mut()).is_pending());
-    drop(first);
-
-    let mut second = Box::pin(framed.write_frame_with_flags_async("new".as_bytes(), 2, 0));
-    assert!(matches!(poll_once(second.as_mut()), Poll::Ready(Err(_))));
-
-    let frames = frames(&written.lock().expect("written"));
-    assert_eq!(frames, vec![(1, b"old".to_vec())]);
+fn transport(pend_first_flush: bool, fail_second_flush: bool) -> TransportState {
+    TransportState {
+        written: Arc::new(Mutex::new(Vec::new())),
+        flushes: Arc::new(AtomicUsize::new(0)),
+        pend_first_flush,
+        fail_second_flush,
+    }
 }

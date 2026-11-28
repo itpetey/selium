@@ -1,6 +1,8 @@
-use super::classify::{is_scalar_ident, option_inner, vec_inner};
-use super::expand::encoding_path;
-use super::*;
+use super::{
+    classify::{is_scalar_ident, option_inner, vec_inner},
+    expand::encoding_path,
+    *,
+};
 
 /// Returns the encode statement for one variant field binding, or `None` for a
 /// skipped field.

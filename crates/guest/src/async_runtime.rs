@@ -191,14 +191,6 @@ impl<T> JoinHandle<T> {
     }
 }
 
-impl<T> Future for JoinHandle<T> {
-    type Output = T;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.poll_inner(cx, || {})
-    }
-}
-
 impl<T> JoinHandle<T> {
     /// Takes the completion value exactly once. A `JoinHandle` is polled to
     /// completion by one task, so a second take is a caller error rather than
@@ -206,6 +198,14 @@ impl<T> JoinHandle<T> {
     fn completed_result(&self) -> T {
         self.take_result()
             .expect("a done join always holds its result")
+    }
+}
+
+impl<T> Future for JoinHandle<T> {
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.poll_inner(cx, || {})
     }
 }
 
@@ -420,6 +420,11 @@ pub(crate) fn task_id_from_waker(waker: &Waker) -> Option<TaskId> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_task_waker() -> Waker {
+    create_waker(0, 1)
+}
+
 /// Wakes `task_id`: makes it runnable from any state and, if it was parked,
 /// enqueues it and notifies a parked worker. A wake racing an in-flight poll
 /// is never lost: the parking word bump is observed by the poller's
@@ -567,11 +572,6 @@ fn create_waker(worker_id: u32, task_id: TaskId) -> Waker {
     // entries, and the data pointer always points at a live `Arc<TaskWake>`
     // for as long as any waker derived from it exists.
     unsafe { Waker::from_raw(RawWaker::new(ptr.cast(), &TASK_WAKE_VTABLE)) }
-}
-
-#[cfg(test)]
-pub(crate) fn test_task_waker() -> Waker {
-    create_waker(0, 1)
 }
 
 /// Drives the entrypoint to its first park.

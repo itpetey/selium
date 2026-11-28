@@ -1,11 +1,13 @@
-use super::attrs::{field_rename, strip_schema_attrs};
-use super::classify::{
-    binding_args_path, classify_data_field, classify_field, collect_generic_params, option_inner,
-    variant_tag,
+use super::{
+    attrs::{field_rename, strip_schema_attrs},
+    classify::{
+        binding_args_path, classify_data_field, classify_field, collect_generic_params,
+        option_inner, variant_tag,
+    },
+    decode::{decode_data_field, decode_field},
+    encode::{encode_data_field, encode_field},
+    *,
 };
-use super::decode::{decode_data_field, decode_field};
-use super::encode::{encode_data_field, encode_field};
-use super::*;
 
 /// Returns the path prefix for encoding types.
 ///

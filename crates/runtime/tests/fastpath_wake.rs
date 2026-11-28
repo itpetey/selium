@@ -61,6 +61,7 @@ fn drain_logs(runtime: &Runtime, process_id: u64) -> Vec<String> {
         })
         .collect()
 }
+
 // scenario: shared-page-fastpath/guest-notify-emission-on-ring-writes/feature-gated-guest-write
 // scenario: shared-page-fastpath/unified-shared-region-wait-registry-stage-1/guest-write-wakes-outbound-drainer
 // scenario: shared-page-fastpath/detection-not-configuration/attach-detects-capability

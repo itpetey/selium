@@ -9,8 +9,11 @@
 //! Host (for example `demo`) projects onto the root namespace, so this guest
 //! serves `sel:///demo`.
 
-use selium_guest::net::http::{HttpServe, HttpServeError, HttpServeStream};
-use selium_guest::{Context, entrypoint, info, spawn, warn};
+use selium_guest::{
+    Context, entrypoint, info,
+    net::http::{HttpServe, HttpServeError, HttpServeStream},
+    spawn, warn,
+};
 use selium_proto_http::HttpResponse;
 
 /// The served unary route. A single-label request Host (`demo`) projects onto

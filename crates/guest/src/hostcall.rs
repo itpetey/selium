@@ -92,6 +92,16 @@ pub fn authorise_attach(
     .map(|_| ())
 }
 
+/// Discards the host-private CA rollback snapshot after the tenant registry
+/// record is durable. Requires the `MintCertificate` capability.
+pub fn commit_tenant_ca(tenant: &str, ca_cert_der: &[u8]) -> Result<()> {
+    hostcall_ready(HostcallRequest::CommitTenantCa {
+        tenant: tenant.to_string(),
+        ca_cert_der: ca_cert_der.to_vec(),
+    })
+    .map(|_| ())
+}
+
 /// Declares a resource the caller owns attachable by resolution, with a
 /// declaration scope naming which callers the declaration admits. While a
 /// live declaration holds, the host accepts a resolve-recording within its
@@ -107,6 +117,21 @@ pub fn declare_attachable_by_resolution(
         scope,
     })
     .map(|_| ())
+}
+
+/// Resolves the current discovery listener after a discovery session failure.
+///
+/// This is the bootstrap complement to discovery's published route: a dead
+/// discovery service cannot resolve its own replacement. The host returns the
+/// current queue only after its owner declared it attachable by resolution and
+/// records that resolution as this process's attach basis.
+pub fn discovery_listener() -> Result<selium_abi::SharedResourceId> {
+    match hostcall_ready(HostcallRequest::DiscoveryListener)? {
+        HostcallOutput::SharedId(shared_id) => Ok(shared_id),
+        other => Err(GuestError::Host(format!(
+            "unexpected hostcall output for DiscoveryListener: {other:?}"
+        ))),
+    }
 }
 
 /// The exact reserved URIs the host expects this process to publish.
@@ -278,26 +303,21 @@ pub fn resource_authority(
     }
 }
 
-/// Resolves the current discovery listener after a discovery session failure.
-///
-/// This is the bootstrap complement to discovery's published route: a dead
-/// discovery service cannot resolve its own replacement. The host returns the
-/// current queue only after its owner declared it attachable by resolution and
-/// records that resolution as this process's attach basis.
-pub fn discovery_listener() -> Result<selium_abi::SharedResourceId> {
-    match hostcall_ready(HostcallRequest::DiscoveryListener)? {
-        HostcallOutput::SharedId(shared_id) => Ok(shared_id),
-        other => Err(GuestError::Host(format!(
-            "unexpected hostcall output for DiscoveryListener: {other:?}"
-        ))),
-    }
-}
-
 /// Deletes a tenant CA key from the host keyring. Requires the
 /// `MintCertificate` capability.
 pub fn revoke_ca(tenant: &str) -> Result<()> {
     hostcall_ready(HostcallRequest::RevokeCa {
         tenant: tenant.to_string(),
+    })
+    .map(|_| ())
+}
+
+/// Restores the CA displaced by a mint whose registry append definitely
+/// failed. Requires the `MintCertificate` capability.
+pub fn rollback_tenant_ca(tenant: &str, ca_cert_der: &[u8]) -> Result<()> {
+    hostcall_ready(HostcallRequest::RollbackTenantCa {
+        tenant: tenant.to_string(),
+        ca_cert_der: ca_cert_der.to_vec(),
     })
     .map(|_| ())
 }
@@ -328,26 +348,6 @@ pub fn sign_tenant_ca(tenant: &str) -> Result<Vec<u8>> {
             "unexpected hostcall output for SignTenantCa: {other:?}"
         ))),
     }
-}
-
-/// Discards the host-private CA rollback snapshot after the tenant registry
-/// record is durable. Requires the `MintCertificate` capability.
-pub fn commit_tenant_ca(tenant: &str, ca_cert_der: &[u8]) -> Result<()> {
-    hostcall_ready(HostcallRequest::CommitTenantCa {
-        tenant: tenant.to_string(),
-        ca_cert_der: ca_cert_der.to_vec(),
-    })
-    .map(|_| ())
-}
-
-/// Restores the CA displaced by a mint whose registry append definitely
-/// failed. Requires the `MintCertificate` capability.
-pub fn rollback_tenant_ca(tenant: &str, ca_cert_der: &[u8]) -> Result<()> {
-    hostcall_ready(HostcallRequest::RollbackTenantCa {
-        tenant: tenant.to_string(),
-        ca_cert_der: ca_cert_der.to_vec(),
-    })
-    .map(|_| ())
 }
 
 /// Signs a client-supplied SPKI into a short-TTL user leaf certificate,
@@ -401,16 +401,6 @@ pub(crate) fn hostcall_ready(request: HostcallRequest) -> Result<HostcallOutput>
             unsafe { selium_hostcall_drop(operation_id) };
             Err(error)
         }
-    }
-}
-
-/// A zero create result means the host exhausted the process's operation
-/// budget before it could register an operation. Every nonzero result is an
-/// operation whose ready, pending, or failed status is obtained by polling.
-fn create_failure() -> GuestError {
-    GuestError::Hostcall {
-        code: selium_abi::AbiErrorCode::MalformedPayload,
-        message: "host rejected the hostcall without a structured reason".to_string(),
     }
 }
 
@@ -475,6 +465,16 @@ pub(crate) fn poll_operation(operation_id: OperationId) -> Result<Option<Hostcal
             CompletionState::Pending { .. } => Ok(None),
             CompletionState::Failed(error) => Err(abi_error_to_guest_error(error)),
         };
+    }
+}
+
+/// A zero create result means the host exhausted the process's operation
+/// budget before it could register an operation. Every nonzero result is an
+/// operation whose ready, pending, or failed status is obtained by polling.
+fn create_failure() -> GuestError {
+    GuestError::Hostcall {
+        code: selium_abi::AbiErrorCode::MalformedPayload,
+        message: "host rejected the hostcall without a structured reason".to_string(),
     }
 }
 

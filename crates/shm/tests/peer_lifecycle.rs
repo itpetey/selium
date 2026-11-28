@@ -106,42 +106,6 @@ fn counting_waker() -> (Arc<CountingWaker>, Waker) {
     (counter, waker)
 }
 
-#[test]
-fn frame_commit_wakes_a_parked_reader() {
-    install_heap_provider();
-    install_generation_callbacks();
-    let channel = park_channel(4096);
-    let mut reader = channel
-        .blocking_reader_awaiting_peer()
-        .expect("awaiting reader");
-    let _writer = channel.blocking_writer().expect("peer attaches");
-
-    // Park on an attached-but-empty ring.
-    let (counter, waker) = counting_waker();
-    let (result, _filled) = poll_read_once(&mut reader, &waker);
-    assert!(
-        matches!(result, Poll::Pending),
-        "empty ring parks the reader"
-    );
-    let parked_wakes = counter.0.load(Ordering::SeqCst);
-
-    // A committed frame must publish its generation advance: the bump alone
-    // leaves the parked reader asleep until an unrelated event re-enters the
-    // guest, which is the regression this test pins.
-    write_frame(&channel, b"hello");
-    assert!(
-        counter.0.load(Ordering::SeqCst) > parked_wakes,
-        "committing a frame must wake a reader parked on the ring"
-    );
-
-    let (result, filled) = poll_read_once(&mut reader, &waker);
-    assert!(matches!(result, Poll::Ready(Ok(()))), "frame is readable");
-    assert!(
-        filled.ends_with(b"hello"),
-        "the committed payload is readable: {filled:?}"
-    );
-}
-
 // scenario: channel-wake-wait/writer-attachment-wakes-channel-readers/writer-registration-fails
 #[test]
 fn failed_writer_registration_publishes_nothing() {
@@ -191,6 +155,42 @@ fn final_frame_precedes_eof() {
     let (result, filled) = poll_read_once(&mut reader, &noop_waker());
     assert!(matches!(result, Poll::Ready(Ok(()))), "EOF after drain");
     assert!(filled.is_empty());
+}
+
+#[test]
+fn frame_commit_wakes_a_parked_reader() {
+    install_heap_provider();
+    install_generation_callbacks();
+    let channel = park_channel(4096);
+    let mut reader = channel
+        .blocking_reader_awaiting_peer()
+        .expect("awaiting reader");
+    let _writer = channel.blocking_writer().expect("peer attaches");
+
+    // Park on an attached-but-empty ring.
+    let (counter, waker) = counting_waker();
+    let (result, _filled) = poll_read_once(&mut reader, &waker);
+    assert!(
+        matches!(result, Poll::Pending),
+        "empty ring parks the reader"
+    );
+    let parked_wakes = counter.0.load(Ordering::SeqCst);
+
+    // A committed frame must publish its generation advance: the bump alone
+    // leaves the parked reader asleep until an unrelated event re-enters the
+    // guest, which is the regression this test pins.
+    write_frame(&channel, b"hello");
+    assert!(
+        counter.0.load(Ordering::SeqCst) > parked_wakes,
+        "committing a frame must wake a reader parked on the ring"
+    );
+
+    let (result, filled) = poll_read_once(&mut reader, &waker);
+    assert!(matches!(result, Poll::Ready(Ok(()))), "frame is readable");
+    assert!(
+        filled.ends_with(b"hello"),
+        "the committed payload is readable: {filled:?}"
+    );
 }
 
 // scenario: peer-lifecycle/initial-peer-absence-is-not-closure/relay-starts-before-its-serving-peer
@@ -254,6 +254,7 @@ fn park_channel(capacity: u64) -> Channel {
     )
     .expect("create channel")
 }
+
 // scenario: channel-wake-wait/wakeable-channel-reads/reader-observes-disconnect-without-spinning
 
 // scenario: peer-lifecycle/peer-attachment-is-observable/peer-attaches-and-closes-before-the-first-read

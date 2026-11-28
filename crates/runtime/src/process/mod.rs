@@ -20,8 +20,6 @@ mod fastpath;
 mod metering;
 mod resources;
 mod scheduling;
-#[cfg(test)]
-mod tests;
 
 impl Runtime {
     /// Stops a process and releases runtime-owned state for it.
@@ -681,3 +679,6 @@ impl Runtime {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

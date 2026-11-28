@@ -47,6 +47,7 @@ fn drain_logs(runtime: &Runtime, process_id: u64) -> Vec<String> {
         })
         .collect()
 }
+
 // scenario: guest-networking/guest-tcp-listener/guest-accepts-a-connection
 // scenario: guest-networking/raw-stream-escape-hatch/byo-framework-drives-the-stream
 // scenario: guest-networking/tcp-stream-via-shared-memory-ring-buffer/guest-reads-data-from-tcp-stream

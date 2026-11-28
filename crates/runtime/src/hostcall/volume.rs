@@ -4,12 +4,12 @@
 //! which volumes a process may open. Durable bytes are metered under the
 //! serving tenant the volume was minted for, not the writing process's own.
 
+use super::HostOperationState;
 use selium_abi::{
     AbiError, AbiErrorCode, Capability, HostcallOutput, LocalResourceId, ProcessId, ResourceClass,
     VolumeDescriptor,
 };
 
-use super::HostOperationState;
 use crate::{Runtime, error::kernel_error};
 
 impl Runtime {

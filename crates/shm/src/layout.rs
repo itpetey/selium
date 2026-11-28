@@ -50,18 +50,18 @@ pub const NEXT_WRITER_ID_OFFSET: u64 = 1048;
 /// session and release the region. The word sits after the last allocated
 /// header field (2112) and well inside `RING_HEADER_SIZE`.
 pub const PEER_CLOSED_OFFSET: u64 = 2112;
-/// Byte offset of the shared live-table writer claim (0 = unclaimed).
-///
-/// Unlike a process-local topic string, this word lives in the actual ring:
-/// every attachment competes for the same atomic CAS, including attachments
-/// from different guests using different labels for the channel.
-pub const TABLE_WRITER_AUTHORITY_OFFSET: u64 = 2120;
 /// Byte offset where the shared `reader_slots` array begins (128 × u64).
 pub const READER_SLOTS_OFFSET: u64 = 24;
 /// Byte offset of the shared `reader_slot_counter` (fetch_add for unique reader slot indices).
 pub const READER_SLOT_COUNTER_OFFSET: u64 = 1056;
 /// Byte offset of the shared ring buffer capacity in bytes.
 pub const SHARED_CAPACITY_OFFSET: u64 = 1072;
+/// Byte offset of the shared live-table writer claim (0 = unclaimed).
+///
+/// Unlike a process-local topic string, this word lives in the actual ring:
+/// every attachment competes for the same atomic CAS, including attachments
+/// from different guests using different labels for the channel.
+pub const TABLE_WRITER_AUTHORITY_OFFSET: u64 = 2120;
 /// Byte offset of the shared `writer_count` (incremented/decremented atomically).
 pub const WRITER_COUNT_OFFSET: u64 = 16;
 /// Byte offset where the shared `writer_slots` array begins (128 × u64).
@@ -414,18 +414,6 @@ pub fn claim_table_writer(backend: &dyn MappingBackend, claim: u64) -> Result<bo
     Ok(backend.compare_exchange_u64(TABLE_WRITER_AUTHORITY_OFFSET, 0, claim)? == 0)
 }
 
-/// Releases a previously held live-table writer claim.
-pub fn release_table_writer(backend: &dyn MappingBackend, claim: u64) -> Result<()> {
-    let previous = backend.compare_exchange_u64(TABLE_WRITER_AUTHORITY_OFFSET, claim, 0)?;
-    if previous == claim {
-        Ok(())
-    } else {
-        Err(Error::TableAuthorityConflict {
-            topic: "shared channel writer claim changed during release".to_string(),
-        })
-    }
-}
-
 /// Decrements the shared `writer_count`.
 pub fn decrement_writer_count(backend: &dyn MappingBackend) -> Result<()> {
     backend
@@ -776,6 +764,18 @@ pub fn release_reader_slot(backend: &dyn MappingBackend, slot: u32) -> Result<()
     store_reader_slot(backend, slot, 0)
 }
 
+/// Releases a previously held live-table writer claim.
+pub fn release_table_writer(backend: &dyn MappingBackend, claim: u64) -> Result<()> {
+    let previous = backend.compare_exchange_u64(TABLE_WRITER_AUTHORITY_OFFSET, claim, 0)?;
+    if previous == claim {
+        Ok(())
+    } else {
+        Err(Error::TableAuthorityConflict {
+            topic: "shared channel writer claim changed during release".to_string(),
+        })
+    }
+}
+
 /// Releases a writer slot (sets it to 0).
 pub fn release_writer_slot(backend: &dyn MappingBackend, slot: u32) -> Result<()> {
     store_writer_slot(backend, slot, 0)
@@ -980,6 +980,45 @@ pub fn write_at(
     Ok(())
 }
 
+/// Writes an already-encoded frame (header + payload) at a reserved position.
+///
+/// The encoded buffer's actual length must equal its header's declared frame
+/// length and fit the ring capacity; a disagreement is rejected before any
+/// bytes are published.
+pub fn write_encoded_frame_at(
+    backend: &dyn MappingBackend,
+    pos: u64,
+    encoded: &[u8],
+    capacity: u64,
+    mask: u64,
+) -> Result<u64> {
+    let header =
+        FrameHeader::decode(encoded.get(..FrameHeader::ENCODED_SIZE).ok_or_else(|| {
+            Error::InvalidFrame("encoded frame is shorter than its header".into())
+        })?)
+        .map_err(|error| Error::InvalidFrame(error.to_string()))?;
+    if encoded.len() as u64 != header.frame_size() {
+        return Err(Error::InvalidFrame(format!(
+            "encoded length {} disagrees with header frame length {}",
+            encoded.len(),
+            header.frame_size()
+        )));
+    }
+    if header.frame_size() > capacity {
+        return Err(Error::CapacityExceeded);
+    }
+    let payload = encoded.get(FrameHeader::ENCODED_SIZE..).unwrap_or_default();
+    write_frame_at(
+        backend,
+        pos,
+        payload,
+        header.tag,
+        header.flags,
+        capacity,
+        mask,
+    )
+}
+
 /// Writes a framed message using single-phase write with release fencing.
 ///
 /// Reserves `frame_size` bytes at the tail, then delegates the write protocol
@@ -1064,45 +1103,6 @@ pub fn write_frame_at(
     write_at(backend, pos, &ready_header.encode(), mask, capacity)?;
 
     bump_generation(backend)
-}
-
-/// Writes an already-encoded frame (header + payload) at a reserved position.
-///
-/// The encoded buffer's actual length must equal its header's declared frame
-/// length and fit the ring capacity; a disagreement is rejected before any
-/// bytes are published.
-pub fn write_encoded_frame_at(
-    backend: &dyn MappingBackend,
-    pos: u64,
-    encoded: &[u8],
-    capacity: u64,
-    mask: u64,
-) -> Result<u64> {
-    let header =
-        FrameHeader::decode(encoded.get(..FrameHeader::ENCODED_SIZE).ok_or_else(|| {
-            Error::InvalidFrame("encoded frame is shorter than its header".into())
-        })?)
-        .map_err(|error| Error::InvalidFrame(error.to_string()))?;
-    if encoded.len() as u64 != header.frame_size() {
-        return Err(Error::InvalidFrame(format!(
-            "encoded length {} disagrees with header frame length {}",
-            encoded.len(),
-            header.frame_size()
-        )));
-    }
-    if header.frame_size() > capacity {
-        return Err(Error::CapacityExceeded);
-    }
-    let payload = encoded.get(FrameHeader::ENCODED_SIZE..).unwrap_or_default();
-    write_frame_at(
-        backend,
-        pos,
-        payload,
-        header.tag,
-        header.flags,
-        capacity,
-        mask,
-    )
 }
 
 /// Scans forward from `start` (exclusive) for the next position holding a

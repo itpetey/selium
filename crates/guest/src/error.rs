@@ -56,13 +56,6 @@ impl GuestError {
     }
 }
 
-pub(crate) fn abi_error_to_guest_error(error: AbiError) -> GuestError {
-    GuestError::Hostcall {
-        code: error.code,
-        message: error.message,
-    }
-}
-
 impl From<AbiError> for GuestError {
     fn from(error: AbiError) -> Self {
         abi_error_to_guest_error(error)
@@ -96,12 +89,10 @@ impl From<selium_wire::RpcError> for GuestError {
     }
 }
 
-pub(crate) fn guest_error_to_wire_error(error: GuestError) -> selium_wire::Error {
-    match error {
-        GuestError::Hostcall { code, message } => {
-            selium_wire::Error::Abi(AbiError { code, message })
-        }
-        other => selium_wire::Error::Guest(other.to_string()),
+pub(crate) fn abi_error_to_guest_error(error: AbiError) -> GuestError {
+    GuestError::Hostcall {
+        code: error.code,
+        message: error.message,
     }
 }
 
@@ -111,6 +102,15 @@ pub(crate) fn guest_error_to_memory_error(error: GuestError) -> selium_memory::M
             selium_memory::MemoryError::Abi(AbiError { code, message })
         }
         other => selium_memory::MemoryError::Other(other.to_string()),
+    }
+}
+
+pub(crate) fn guest_error_to_wire_error(error: GuestError) -> selium_wire::Error {
+    match error {
+        GuestError::Hostcall { code, message } => {
+            selium_wire::Error::Abi(AbiError { code, message })
+        }
+        other => selium_wire::Error::Guest(other.to_string()),
     }
 }
 

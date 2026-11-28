@@ -175,6 +175,7 @@ impl VolumeHandle for MemVolume {
         Ok(())
     }
 }
+
 // scenario: selium-store/crash-consistent-recovery/torn-tail-record-discarded
 
 #[test]
@@ -233,6 +234,7 @@ fn a_truncated_volume_mid_record_keeps_the_complete_prefix() {
         2
     );
 }
+
 // scenario: selium-store/durable-slice-resolution/manifest-resolves-to-a-slice
 // scenario: selium-store/durable-slice-resolution/absent-blob-cannot-be-resolved
 
@@ -290,6 +292,7 @@ fn append(store: &Store<MemVolumes>, log: &str, payload: &[u8]) -> u64 {
         .append("acme", log, 7, Vec::new(), payload.to_vec())
         .expect("append")
 }
+
 // scenario: selium-store/durable-log-semantics/append-and-replay
 
 #[test]
@@ -321,6 +324,7 @@ fn append_and_replay_are_ordered() {
         .expect("bounded replay");
     assert_eq!(bounded.len(), 1);
 }
+
 // scenario: selium-store/blob-store-semantics/put-and-get-round-trip
 // scenario: selium-store/blob-store-semantics/manifest-for-an-absent-blob-rejected
 
@@ -354,6 +358,7 @@ fn blob_put_get_and_manifest_round_trip() {
         .expect_err("absent blob rejected");
     assert_eq!(failure.code, "UnknownBlob");
 }
+
 // scenario: selium-store/durable-slice-resolution/cross-tenant-resolution-excluded
 // scenario: selium-store/slice-stability/a-slice-never-goes-stale
 
@@ -392,6 +397,7 @@ fn blob_slice_is_stable_across_further_writes() {
         None
     );
 }
+
 // scenario: selium-store/durable-log-semantics/checkpoint-references-a-missing-sequence
 
 #[test]
@@ -421,6 +427,42 @@ fn checkpoint_references_an_existing_sequence() {
         "NotFound"
     );
 }
+
+// scenario: verification-gate/crash-injection-stops-durable-components-mid-write/store-stops-between-append-and-manifest-publication
+#[test]
+fn crash_between_blob_append_and_manifest_publish_exposes_only_acknowledged_state() {
+    let (volumes, store) = store();
+    let id = store
+        .put_blob("acme", "assets", b"module")
+        .expect("append the blob");
+
+    // Crash here: the blob append committed, the manifest publish never ran.
+    let restarted = Store::new(volumes);
+    assert_eq!(
+        restarted.get_blob("acme", "assets", &id).expect("get"),
+        Some(b"module".to_vec()),
+        "the acknowledged append survives the restart"
+    );
+    assert_eq!(
+        restarted
+            .get_manifest("acme", "assets", "latest")
+            .expect("manifest"),
+        None,
+        "a manifest that was never published must not appear after restart"
+    );
+
+    // The publish retried after restart becomes the visible manifest.
+    restarted
+        .set_manifest("acme", "assets", "latest", &id)
+        .expect("manifest");
+    assert_eq!(
+        restarted
+            .get_manifest("acme", "assets", "latest")
+            .expect("manifest"),
+        Some(id)
+    );
+}
+
 // scenario: selium-store/tenant-scoped-volume-layout/cross-tenant-read-is-excluded
 
 #[test]
@@ -496,6 +538,7 @@ fn format_round_trips_records_and_volume_names() {
         "orders".to_string()
     );
 }
+
 // scenario: selium-store/tenant-scoped-volume-layout/same-name-in-two-tenants-is-distinct
 
 #[test]
@@ -511,309 +554,6 @@ fn identical_names_in_two_tenants_are_distinct() {
     let beta = store.replay("beta", "orders", 0, u32::MAX).expect("beta");
     assert_eq!(acme[0].payload, b"acme-1".to_vec());
     assert_eq!(beta[0].payload, b"beta-1".to_vec());
-}
-
-fn store() -> (MemVolumes, Store<MemVolumes>) {
-    let volumes = MemVolumes::default();
-    let store = Store::new(volumes.clone());
-    (volumes, store)
-}
-// scenario: selium-store/crash-consistent-recovery/synced-state-survives-restart
-
-#[test]
-fn synced_state_survives_a_store_restart() {
-    let (volumes, store) = store();
-    let sequence = append(&store, "orders", b"durable");
-    store
-        .write_checkpoint("acme", "orders", "boot", sequence)
-        .expect("checkpoint");
-    let blob_id = store.put_blob("acme", "assets", b"module").expect("put");
-    store
-        .set_manifest("acme", "assets", "latest", &blob_id)
-        .expect("manifest");
-
-    // A fresh store over the same volumes is what a restart produces.
-    let restarted = Store::new(volumes);
-    let records = restarted
-        .replay("acme", "orders", 0, u32::MAX)
-        .expect("replay");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].payload, b"durable".to_vec());
-    assert_eq!(
-        restarted
-            .read_checkpoint("acme", "orders", "boot")
-            .expect("checkpoint"),
-        Some(sequence)
-    );
-    assert_eq!(
-        restarted.get_blob("acme", "assets", &blob_id).expect("get"),
-        Some(b"module".to_vec())
-    );
-    assert_eq!(
-        restarted
-            .get_manifest("acme", "assets", "latest")
-            .expect("manifest"),
-        Some(blob_id)
-    );
-    assert_eq!(
-        restarted
-            .append("acme", "orders", 7, Vec::new(), b"next".to_vec())
-            .expect("append"),
-        2
-    );
-}
-
-// scenario: verification-gate/crash-injection-stops-durable-components-mid-write/store-stops-between-append-and-manifest-publication
-#[test]
-fn crash_between_blob_append_and_manifest_publish_exposes_only_acknowledged_state() {
-    let (volumes, store) = store();
-    let id = store
-        .put_blob("acme", "assets", b"module")
-        .expect("append the blob");
-
-    // Crash here: the blob append committed, the manifest publish never ran.
-    let restarted = Store::new(volumes);
-    assert_eq!(
-        restarted.get_blob("acme", "assets", &id).expect("get"),
-        Some(b"module".to_vec()),
-        "the acknowledged append survives the restart"
-    );
-    assert_eq!(
-        restarted
-            .get_manifest("acme", "assets", "latest")
-            .expect("manifest"),
-        None,
-        "a manifest that was never published must not appear after restart"
-    );
-
-    // The publish retried after restart becomes the visible manifest.
-    restarted
-        .set_manifest("acme", "assets", "latest", &id)
-        .expect("manifest");
-    assert_eq!(
-        restarted
-            .get_manifest("acme", "assets", "latest")
-            .expect("manifest"),
-        Some(id)
-    );
-}
-
-// scenario: selium-store/recovery-precedes-every-first-blob-mutation/put-is-the-first-operation-after-restart
-// scenario: selium-store/recovered-blob-content-matches-its-identity/existing-content-is-put-again
-#[test]
-fn put_as_first_operation_after_restart_recovers_existing_state() {
-    let volumes = MemVolumes::default();
-    let store = Store::new(volumes.clone());
-    let existing = store
-        .put_blob("acme", "assets", b"existing")
-        .expect("put existing");
-    store
-        .set_manifest("acme", "assets", "latest", &existing)
-        .expect("manifest");
-    let volume = format::blob_volume("assets", &existing);
-    let before_len = volumes.volume_len(Some("acme"), &volume);
-
-    // The first operation after restart is a put: recovery must precede it.
-    let restarted = Store::new(volumes.clone());
-    let new_id = restarted
-        .put_blob("acme", "assets", b"new")
-        .expect("put new");
-    assert_eq!(
-        restarted
-            .get_blob("acme", "assets", &existing)
-            .expect("get"),
-        Some(b"existing".to_vec()),
-        "a pre-existing blob remains resolvable after a first-op put"
-    );
-    assert_eq!(
-        restarted
-            .get_manifest("acme", "assets", "latest")
-            .expect("manifest"),
-        Some(existing.clone()),
-        "pre-existing manifests survive a first-op put"
-    );
-    assert_eq!(
-        restarted.get_blob("acme", "assets", &new_id).expect("get"),
-        Some(b"new".to_vec())
-    );
-
-    // Putting existing content again validates and acknowledges it without a
-    // second append or a changed slice.
-    assert_eq!(
-        restarted
-            .put_blob("acme", "assets", b"existing")
-            .expect("duplicate put"),
-        existing
-    );
-    assert_eq!(
-        volumes.volume_len(Some("acme"), &volume),
-        before_len,
-        "duplicate put must not append a second copy"
-    );
-}
-
-// scenario: selium-store/recovered-blob-content-matches-its-identity/torn-blob-append
-#[test]
-fn torn_tail_preserves_the_valid_acknowledged_blob_prefix() {
-    let volumes = MemVolumes::default();
-    let store = Store::new(volumes.clone());
-    let id = store
-        .put_blob("acme", "assets", b"payload")
-        .expect("put payload");
-    store
-        .set_manifest("acme", "assets", "latest", &id)
-        .expect("manifest");
-    let volume = format::blob_volume("assets", &id);
-    let acknowledged_len = volumes.volume_len(Some("acme"), &volume);
-
-    // Simulate an interrupted append after the committed bytes.
-    volumes.append_raw(Some("acme"), &volume, b"torn-tail");
-    let recovered_len = volumes.volume_len(Some("acme"), &volume);
-
-    let restarted = Store::new(volumes.clone());
-    assert_eq!(
-        restarted.get_blob("acme", "assets", &id).expect("get"),
-        Some(b"payload".to_vec()),
-        "recovery exposes exactly the valid prefix, never the torn tail"
-    );
-    assert_eq!(
-        restarted
-            .resolve_slice("acme", "assets", &id)
-            .expect("slice"),
-        Some((volume.clone(), acknowledged_len as u64)),
-        "the slice is bounded to the acknowledged prefix"
-    );
-    assert_eq!(
-        restarted
-            .get_manifest("acme", "assets", "latest")
-            .expect("manifest"),
-        Some(id.clone()),
-        "a manifest to the valid prefix remains coherent"
-    );
-    assert_eq!(
-        volumes.volume_bytes(Some("acme"), &volume),
-        [b"payload".as_slice(), b"torn-tail".as_slice()].concat(),
-        "recovery does not delete previously acknowledged bytes"
-    );
-
-    restarted
-        .put_blob("acme", "assets", b"payload")
-        .expect("retry the acknowledged put");
-    assert_eq!(
-        volumes.volume_len(Some("acme"), &volume),
-        recovered_len,
-        "retry validates the prefix without appending another payload"
-    );
-}
-
-#[test]
-fn partial_first_blob_append_is_hidden_and_corrected_without_duplication() {
-    let volumes = MemVolumes::default();
-    let payload = b"complete payload";
-    let id = format::blob_id(payload);
-    let volume = format::blob_volume("assets", &id);
-    volumes.append_raw(Some("acme"), &volume, &payload[..5]);
-
-    let store = Store::new(volumes.clone());
-    assert_eq!(
-        store.get_blob("acme", "assets", &id).expect("get"),
-        None,
-        "a partial first append is not a valid blob"
-    );
-    assert_eq!(
-        store.put_blob("acme", "assets", payload).expect("retry"),
-        id
-    );
-    assert_eq!(
-        volumes.volume_bytes(Some("acme"), &volume),
-        payload,
-        "the corrected put replaces only the unacknowledged partial bytes"
-    );
-    assert_eq!(
-        store.get_blob("acme", "assets", &id).expect("get"),
-        Some(payload.to_vec())
-    );
-}
-
-#[test]
-fn manifest_pointing_at_a_torn_blob_does_not_replace_the_valid_mapping() {
-    let volumes = MemVolumes::default();
-    let store = Store::new(volumes.clone());
-    let valid_id = store
-        .put_blob("acme", "assets", b"valid")
-        .expect("put valid");
-    store
-        .set_manifest("acme", "assets", "latest", &valid_id)
-        .expect("valid manifest");
-
-    let torn_payload = b"torn replacement";
-    let torn_id = format::blob_id(torn_payload);
-    let torn_volume = format::blob_volume("assets", &torn_id);
-    volumes.append_raw(Some("acme"), &torn_volume, &torn_payload[..4]);
-    let manifest = format::frame(&format::encode_manifest("latest", &torn_id));
-    volumes.append_raw(Some("acme"), &format::manifest_volume("assets"), &manifest);
-
-    let restarted = Store::new(volumes);
-    assert_eq!(
-        restarted
-            .get_manifest("acme", "assets", "latest")
-            .expect("manifest"),
-        Some(valid_id.clone()),
-        "the unresolvable replacement does not shadow the valid mapping"
-    );
-    assert_eq!(
-        restarted
-            .get_blob("acme", "assets", &valid_id)
-            .expect("valid blob"),
-        Some(b"valid".to_vec())
-    );
-    assert_eq!(
-        restarted
-            .get_blob("acme", "assets", &torn_id)
-            .expect("torn blob"),
-        None
-    );
-}
-
-#[test]
-fn sync_failure_retry_validates_and_syncs_without_a_duplicate_append() {
-    let volumes = MemVolumes::default();
-    let store = Store::new(volumes.clone());
-    let payload = b"append succeeded before sync failed";
-    let id = format::blob_id(payload);
-    let volume = format::blob_volume("assets", &id);
-
-    volumes.set_fail_sync(true);
-    store
-        .put_blob("acme", "assets", payload)
-        .expect_err("the first sync failure is returned");
-    assert_eq!(
-        volumes.volume_bytes(Some("acme"), &volume),
-        payload,
-        "the fault occurs after the append"
-    );
-
-    volumes.set_fail_sync(false);
-    assert_eq!(
-        store.put_blob("acme", "assets", payload).expect("retry"),
-        id
-    );
-    assert_eq!(
-        volumes.volume_bytes(Some("acme"), &volume),
-        payload,
-        "retry does not append a duplicate payload"
-    );
-    assert_eq!(
-        store.get_blob("acme", "assets", &id).expect("get"),
-        Some(payload.to_vec()),
-        "the retried put is acknowledged only after validating content"
-    );
-
-    let restarted = Store::new(volumes);
-    assert_eq!(
-        restarted.get_blob("acme", "assets", &id).expect("get"),
-        Some(payload.to_vec())
-    );
 }
 
 #[test]
@@ -886,4 +626,273 @@ fn injected_sync_failure_is_reported_for_an_appended_record() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].sequence, sequence);
     assert_eq!(records[0].payload, b"policy".to_vec());
+}
+
+#[test]
+fn manifest_pointing_at_a_torn_blob_does_not_replace_the_valid_mapping() {
+    let volumes = MemVolumes::default();
+    let store = Store::new(volumes.clone());
+    let valid_id = store
+        .put_blob("acme", "assets", b"valid")
+        .expect("put valid");
+    store
+        .set_manifest("acme", "assets", "latest", &valid_id)
+        .expect("valid manifest");
+
+    let torn_payload = b"torn replacement";
+    let torn_id = format::blob_id(torn_payload);
+    let torn_volume = format::blob_volume("assets", &torn_id);
+    volumes.append_raw(Some("acme"), &torn_volume, &torn_payload[..4]);
+    let manifest = format::frame(&format::encode_manifest("latest", &torn_id));
+    volumes.append_raw(Some("acme"), &format::manifest_volume("assets"), &manifest);
+
+    let restarted = Store::new(volumes);
+    assert_eq!(
+        restarted
+            .get_manifest("acme", "assets", "latest")
+            .expect("manifest"),
+        Some(valid_id.clone()),
+        "the unresolvable replacement does not shadow the valid mapping"
+    );
+    assert_eq!(
+        restarted
+            .get_blob("acme", "assets", &valid_id)
+            .expect("valid blob"),
+        Some(b"valid".to_vec())
+    );
+    assert_eq!(
+        restarted
+            .get_blob("acme", "assets", &torn_id)
+            .expect("torn blob"),
+        None
+    );
+}
+
+#[test]
+fn partial_first_blob_append_is_hidden_and_corrected_without_duplication() {
+    let volumes = MemVolumes::default();
+    let payload = b"complete payload";
+    let id = format::blob_id(payload);
+    let volume = format::blob_volume("assets", &id);
+    volumes.append_raw(Some("acme"), &volume, &payload[..5]);
+
+    let store = Store::new(volumes.clone());
+    assert_eq!(
+        store.get_blob("acme", "assets", &id).expect("get"),
+        None,
+        "a partial first append is not a valid blob"
+    );
+    assert_eq!(
+        store.put_blob("acme", "assets", payload).expect("retry"),
+        id
+    );
+    assert_eq!(
+        volumes.volume_bytes(Some("acme"), &volume),
+        payload,
+        "the corrected put replaces only the unacknowledged partial bytes"
+    );
+    assert_eq!(
+        store.get_blob("acme", "assets", &id).expect("get"),
+        Some(payload.to_vec())
+    );
+}
+
+// scenario: selium-store/recovery-precedes-every-first-blob-mutation/put-is-the-first-operation-after-restart
+// scenario: selium-store/recovered-blob-content-matches-its-identity/existing-content-is-put-again
+#[test]
+fn put_as_first_operation_after_restart_recovers_existing_state() {
+    let volumes = MemVolumes::default();
+    let store = Store::new(volumes.clone());
+    let existing = store
+        .put_blob("acme", "assets", b"existing")
+        .expect("put existing");
+    store
+        .set_manifest("acme", "assets", "latest", &existing)
+        .expect("manifest");
+    let volume = format::blob_volume("assets", &existing);
+    let before_len = volumes.volume_len(Some("acme"), &volume);
+
+    // The first operation after restart is a put: recovery must precede it.
+    let restarted = Store::new(volumes.clone());
+    let new_id = restarted
+        .put_blob("acme", "assets", b"new")
+        .expect("put new");
+    assert_eq!(
+        restarted
+            .get_blob("acme", "assets", &existing)
+            .expect("get"),
+        Some(b"existing".to_vec()),
+        "a pre-existing blob remains resolvable after a first-op put"
+    );
+    assert_eq!(
+        restarted
+            .get_manifest("acme", "assets", "latest")
+            .expect("manifest"),
+        Some(existing.clone()),
+        "pre-existing manifests survive a first-op put"
+    );
+    assert_eq!(
+        restarted.get_blob("acme", "assets", &new_id).expect("get"),
+        Some(b"new".to_vec())
+    );
+
+    // Putting existing content again validates and acknowledges it without a
+    // second append or a changed slice.
+    assert_eq!(
+        restarted
+            .put_blob("acme", "assets", b"existing")
+            .expect("duplicate put"),
+        existing
+    );
+    assert_eq!(
+        volumes.volume_len(Some("acme"), &volume),
+        before_len,
+        "duplicate put must not append a second copy"
+    );
+}
+
+fn store() -> (MemVolumes, Store<MemVolumes>) {
+    let volumes = MemVolumes::default();
+    let store = Store::new(volumes.clone());
+    (volumes, store)
+}
+
+#[test]
+fn sync_failure_retry_validates_and_syncs_without_a_duplicate_append() {
+    let volumes = MemVolumes::default();
+    let store = Store::new(volumes.clone());
+    let payload = b"append succeeded before sync failed";
+    let id = format::blob_id(payload);
+    let volume = format::blob_volume("assets", &id);
+
+    volumes.set_fail_sync(true);
+    store
+        .put_blob("acme", "assets", payload)
+        .expect_err("the first sync failure is returned");
+    assert_eq!(
+        volumes.volume_bytes(Some("acme"), &volume),
+        payload,
+        "the fault occurs after the append"
+    );
+
+    volumes.set_fail_sync(false);
+    assert_eq!(
+        store.put_blob("acme", "assets", payload).expect("retry"),
+        id
+    );
+    assert_eq!(
+        volumes.volume_bytes(Some("acme"), &volume),
+        payload,
+        "retry does not append a duplicate payload"
+    );
+    assert_eq!(
+        store.get_blob("acme", "assets", &id).expect("get"),
+        Some(payload.to_vec()),
+        "the retried put is acknowledged only after validating content"
+    );
+
+    let restarted = Store::new(volumes);
+    assert_eq!(
+        restarted.get_blob("acme", "assets", &id).expect("get"),
+        Some(payload.to_vec())
+    );
+}
+
+// scenario: selium-store/crash-consistent-recovery/synced-state-survives-restart
+
+#[test]
+fn synced_state_survives_a_store_restart() {
+    let (volumes, store) = store();
+    let sequence = append(&store, "orders", b"durable");
+    store
+        .write_checkpoint("acme", "orders", "boot", sequence)
+        .expect("checkpoint");
+    let blob_id = store.put_blob("acme", "assets", b"module").expect("put");
+    store
+        .set_manifest("acme", "assets", "latest", &blob_id)
+        .expect("manifest");
+
+    // A fresh store over the same volumes is what a restart produces.
+    let restarted = Store::new(volumes);
+    let records = restarted
+        .replay("acme", "orders", 0, u32::MAX)
+        .expect("replay");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].payload, b"durable".to_vec());
+    assert_eq!(
+        restarted
+            .read_checkpoint("acme", "orders", "boot")
+            .expect("checkpoint"),
+        Some(sequence)
+    );
+    assert_eq!(
+        restarted.get_blob("acme", "assets", &blob_id).expect("get"),
+        Some(b"module".to_vec())
+    );
+    assert_eq!(
+        restarted
+            .get_manifest("acme", "assets", "latest")
+            .expect("manifest"),
+        Some(blob_id)
+    );
+    assert_eq!(
+        restarted
+            .append("acme", "orders", 7, Vec::new(), b"next".to_vec())
+            .expect("append"),
+        2
+    );
+}
+
+// scenario: selium-store/recovered-blob-content-matches-its-identity/torn-blob-append
+#[test]
+fn torn_tail_preserves_the_valid_acknowledged_blob_prefix() {
+    let volumes = MemVolumes::default();
+    let store = Store::new(volumes.clone());
+    let id = store
+        .put_blob("acme", "assets", b"payload")
+        .expect("put payload");
+    store
+        .set_manifest("acme", "assets", "latest", &id)
+        .expect("manifest");
+    let volume = format::blob_volume("assets", &id);
+    let acknowledged_len = volumes.volume_len(Some("acme"), &volume);
+
+    // Simulate an interrupted append after the committed bytes.
+    volumes.append_raw(Some("acme"), &volume, b"torn-tail");
+    let recovered_len = volumes.volume_len(Some("acme"), &volume);
+
+    let restarted = Store::new(volumes.clone());
+    assert_eq!(
+        restarted.get_blob("acme", "assets", &id).expect("get"),
+        Some(b"payload".to_vec()),
+        "recovery exposes exactly the valid prefix, never the torn tail"
+    );
+    assert_eq!(
+        restarted
+            .resolve_slice("acme", "assets", &id)
+            .expect("slice"),
+        Some((volume.clone(), acknowledged_len as u64)),
+        "the slice is bounded to the acknowledged prefix"
+    );
+    assert_eq!(
+        restarted
+            .get_manifest("acme", "assets", "latest")
+            .expect("manifest"),
+        Some(id.clone()),
+        "a manifest to the valid prefix remains coherent"
+    );
+    assert_eq!(
+        volumes.volume_bytes(Some("acme"), &volume),
+        [b"payload".as_slice(), b"torn-tail".as_slice()].concat(),
+        "recovery does not delete previously acknowledged bytes"
+    );
+
+    restarted
+        .put_blob("acme", "assets", b"payload")
+        .expect("retry the acknowledged put");
+    assert_eq!(
+        volumes.volume_len(Some("acme"), &volume),
+        recovered_len,
+        "retry validates the prefix without appending another payload"
+    );
 }

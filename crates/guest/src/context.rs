@@ -24,11 +24,11 @@ use crate::{
     watch::{ROUTE_TABLE_ROUTE, RouteEvent, RouteWatch},
 };
 
+/// The root-namespace route of the discovery RPC listener.
+pub const DISCOVERY_ROUTE: &str = "sel:///discovery";
 /// How long a serve-side guest waits for a protocol-handler claim to be
 /// published before treating it as absent.
 const HANDLER_RESOLVE_BOUND: Duration = Duration::from_secs(60);
-/// The root-namespace route of the discovery RPC listener.
-pub const DISCOVERY_ROUTE: &str = "sel:///discovery";
 /// RPC ring capacity for discovery replies.
 const RPC_REP_CAPACITY: u64 = 4096;
 /// RPC ring capacity for discovery requests.

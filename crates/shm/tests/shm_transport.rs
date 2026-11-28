@@ -66,6 +66,7 @@ async fn awaiting_peer_read_only_transport_parks_before_attachment() {
     };
     assert!(!closed, "an unattached peer is not a closed peer");
 }
+
 // scenario: channel-wake-wait/wakeable-channel-writes-park-backpressure/parked-writer-resumes-after-reader-advance
 
 #[tokio::test]
@@ -356,6 +357,7 @@ fn expect_write_error(transport: &mut ShmTransport) -> std::io::Error {
         }
     }
 }
+
 // scenario: transport-abstraction/messagetransport-trait/transport-signals-data-available
 // scenario: transport-abstraction/frame-format-transport-independent/frame-written-over-shm-is-readable-over-shm
 // scenario: framed-io/framedread-type/read-a-complete-frame

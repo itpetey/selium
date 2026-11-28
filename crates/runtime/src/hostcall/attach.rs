@@ -6,13 +6,13 @@
 //! `RecordResolvedResourceFor`) record that basis; a queue handoff transfers
 //! ownership and the region's quota reservation to the receiver.
 
+use super::HostOperationState;
 use selium_abi::{
     AbiError, AbiErrorCode, AttachDeclarationScope, Capability, HostcallOutput, ProcessId,
     ResourceClass, ResourceIdentity, ResourceSelector, SharedResourceId,
 };
 use wasmtiny::{RegionProt as WasmProt, runtime::SharedMemory};
 
-use super::HostOperationState;
 use crate::{Runtime, error::kernel_error};
 
 impl Runtime {

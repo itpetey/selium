@@ -6,6 +6,7 @@ fn ui() {
     let t = trybuild::TestCases::new();
     t.compile_fail("tests/ui/*.rs");
 }
+
 // scenario: selium-guest-macros/result-entrypoint-error-type-validation/error-typed-error-type-accepted
 // scenario: selium-guest-macros/context-aware-entrypoint-parameter/macro-injects-context-into-entrypoint
 // scenario: selium-guest-macros/context-aware-entrypoint-parameter/macro-forwards-multiple-integer-arguments

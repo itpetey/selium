@@ -7,7 +7,10 @@
 //! length.
 
 use libfuzzer_sys::fuzz_target;
-use selium_memory::{FrameHeader, RegionMapping};
+use selium_memory::{
+    FrameHeader,
+    RegionMapping,
+};
 
 const CAPACITY: u64 = 4096;
 

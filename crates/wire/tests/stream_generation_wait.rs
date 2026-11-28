@@ -23,6 +23,8 @@ static PEER: Mutex<Option<DuplexStream>> = Mutex::new(None);
 
 struct TestTransport(DuplexStream);
 
+struct CountWaker(AtomicUsize);
+
 impl AsyncRead for TestTransport {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -71,6 +73,16 @@ impl MessageTransport for TestTransport {
     }
 }
 
+impl Wake for CountWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 fn commit_during_registration(region_id: u64, observed_generation: u64, _waker: &Waker) {
     assert_eq!(region_id, 42);
     assert_eq!(observed_generation, 0);
@@ -89,20 +101,6 @@ fn commit_during_registration(region_id: u64, observed_generation: u64, _waker: 
         Pin::new(peer.as_mut().expect("reply peer installed")).poll_write(&mut cx, &frame);
     assert!(matches!(written, Poll::Ready(Ok(len)) if len == frame.len()));
     GENERATION.fetch_add(1, Ordering::SeqCst);
-}
-
-fn ignore_generation_advance(_region_id: u64, _new_generation: u64) {}
-
-struct CountWaker(AtomicUsize);
-
-impl Wake for CountWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
 }
 
 #[tokio::test]
@@ -174,3 +172,5 @@ async fn frames_committed_during_wait_registration_rewake_rpc_readers() {
     };
     assert_eq!(request.payload().expect("decode request"), "ready");
 }
+
+fn ignore_generation_advance(_region_id: u64, _new_generation: u64) {}

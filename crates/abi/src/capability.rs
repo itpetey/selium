@@ -1,8 +1,8 @@
 //! Capability vocabulary, grant selectors, and scope matching.
 
-use crate::uri;
-use crate::{LocalResourceId, NetworkEndpoint, SharedResourceId};
 use rkyv::{Archive, Deserialize, Serialize};
+
+use crate::{LocalResourceId, NetworkEndpoint, SharedResourceId, uri};
 
 /// Capability required to perform a class of host operations.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Archive, Serialize, Deserialize)]
@@ -64,73 +64,6 @@ pub enum Capability {
     /// conferred on a child process. Held solely by the identity system guest,
     /// which owns the mapping durably.
     DomainWrite,
-}
-
-impl Capability {
-    /// Every capability, in declaration order.
-    ///
-    /// This is the single source for whole-vocabulary checks (coverage tests,
-    /// bootstrap-provisioning audits, documentation). [`Self::name`] is
-    /// exhaustive, so adding a variant fails to compile until it is named; the
-    /// coverage test then fails until the variant is listed here too.
-    pub const ALL: &'static [Capability] = &[
-        Self::ProcessLifecycle,
-        Self::SharedMemory,
-        Self::Signal,
-        Self::Network,
-        Self::Storage,
-        Self::SessionLifecycle,
-        Self::ActivityRead,
-        Self::MeteringRead,
-        Self::GuestLogRead,
-        Self::GuestLogWrite,
-        Self::HostQueue,
-        Self::DelegateGrants,
-        Self::RouteClaim,
-        Self::MintCertificate,
-        Self::QuotaWrite,
-        Self::ProcessProbe,
-        Self::DomainWrite,
-    ];
-
-    /// The capability's stable identifier, used in diagnostics and error
-    /// messages.
-    pub const fn name(&self) -> &'static str {
-        match self {
-            Self::ProcessLifecycle => "ProcessLifecycle",
-            Self::SharedMemory => "SharedMemory",
-            Self::Signal => "Signal",
-            Self::Network => "Network",
-            Self::Storage => "Storage",
-            Self::SessionLifecycle => "SessionLifecycle",
-            Self::ActivityRead => "ActivityRead",
-            Self::MeteringRead => "MeteringRead",
-            Self::GuestLogRead => "GuestLogRead",
-            Self::GuestLogWrite => "GuestLogWrite",
-            Self::HostQueue => "HostQueue",
-            Self::DelegateGrants => "DelegateGrants",
-            Self::RouteClaim => "RouteClaim",
-            Self::MintCertificate => "MintCertificate",
-            Self::QuotaWrite => "QuotaWrite",
-            Self::ProcessProbe => "ProcessProbe",
-            Self::DomainWrite => "DomainWrite",
-        }
-    }
-
-    /// True when only the host's bootstrap may provision this capability: a
-    /// spawn that confers it on a child process is denied, even when the
-    /// parent holds it.
-    pub const fn is_bootstrap_provisioned(&self) -> bool {
-        matches!(
-            self,
-            Self::DelegateGrants
-                | Self::RouteClaim
-                | Self::MintCertificate
-                | Self::QuotaWrite
-                | Self::ProcessProbe
-                | Self::DomainWrite
-        )
-    }
 }
 
 /// Identity of a resource in either local-handle or shared-resource space.
@@ -303,6 +236,73 @@ pub struct ResourceAuthority {
     /// queried class. Empty when `owned` is true or nothing with that id is
     /// owned.
     pub other_classes: Vec<ResourceClass>,
+}
+
+impl Capability {
+    /// Every capability, in declaration order.
+    ///
+    /// This is the single source for whole-vocabulary checks (coverage tests,
+    /// bootstrap-provisioning audits, documentation). [`Self::name`] is
+    /// exhaustive, so adding a variant fails to compile until it is named; the
+    /// coverage test then fails until the variant is listed here too.
+    pub const ALL: &'static [Capability] = &[
+        Self::ProcessLifecycle,
+        Self::SharedMemory,
+        Self::Signal,
+        Self::Network,
+        Self::Storage,
+        Self::SessionLifecycle,
+        Self::ActivityRead,
+        Self::MeteringRead,
+        Self::GuestLogRead,
+        Self::GuestLogWrite,
+        Self::HostQueue,
+        Self::DelegateGrants,
+        Self::RouteClaim,
+        Self::MintCertificate,
+        Self::QuotaWrite,
+        Self::ProcessProbe,
+        Self::DomainWrite,
+    ];
+
+    /// The capability's stable identifier, used in diagnostics and error
+    /// messages.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::ProcessLifecycle => "ProcessLifecycle",
+            Self::SharedMemory => "SharedMemory",
+            Self::Signal => "Signal",
+            Self::Network => "Network",
+            Self::Storage => "Storage",
+            Self::SessionLifecycle => "SessionLifecycle",
+            Self::ActivityRead => "ActivityRead",
+            Self::MeteringRead => "MeteringRead",
+            Self::GuestLogRead => "GuestLogRead",
+            Self::GuestLogWrite => "GuestLogWrite",
+            Self::HostQueue => "HostQueue",
+            Self::DelegateGrants => "DelegateGrants",
+            Self::RouteClaim => "RouteClaim",
+            Self::MintCertificate => "MintCertificate",
+            Self::QuotaWrite => "QuotaWrite",
+            Self::ProcessProbe => "ProcessProbe",
+            Self::DomainWrite => "DomainWrite",
+        }
+    }
+
+    /// True when only the host's bootstrap may provision this capability: a
+    /// spawn that confers it on a child process is denied, even when the
+    /// parent holds it.
+    pub const fn is_bootstrap_provisioned(&self) -> bool {
+        matches!(
+            self,
+            Self::DelegateGrants
+                | Self::RouteClaim
+                | Self::MintCertificate
+                | Self::QuotaWrite
+                | Self::ProcessProbe
+                | Self::DomainWrite
+        )
+    }
 }
 
 impl LocalityScope {

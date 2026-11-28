@@ -5,12 +5,12 @@
 //! hostcalls are gated by the bootstrap-provisioned `ProcessProbe` authority
 //! because process membership and grant state are registry state.
 
+use super::HostOperationState;
 use selium_abi::{
     AbiError, AbiErrorCode, Capability, CapabilityGrant, HostcallOutput, ModuleSource, ProcessId,
     ResourceClass, ResourceIdentity, ScopeContext, SharedResourceId,
 };
 
-use super::HostOperationState;
 use crate::{Runtime, SystemGuestDescriptor, error::kernel_error};
 
 impl Runtime {

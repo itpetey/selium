@@ -7,7 +7,10 @@
 //! panic, unbounded allocation, or undefined behaviour is a defect.
 
 use libfuzzer_sys::fuzz_target;
-use selium_abi::{HOSTCALL_ENVELOPE_MAX_BYTES, HostcallEnvelope};
+use selium_abi::{
+    HOSTCALL_ENVELOPE_MAX_BYTES,
+    HostcallEnvelope,
+};
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > HOSTCALL_ENVELOPE_MAX_BYTES {

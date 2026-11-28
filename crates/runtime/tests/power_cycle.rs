@@ -89,6 +89,7 @@ fn platform_guests() -> Vec<selium_runtime::SystemGuestDescriptor> {
         )),
     ]
 }
+
 // scenario: selium-store/store-owned-durability-policy/durable-acknowledgement-survives-a-power-cycle
 
 // scenario: control-plane/module-upload-to-the-durable-store/upload-stores-a-module

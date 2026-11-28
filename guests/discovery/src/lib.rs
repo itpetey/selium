@@ -899,64 +899,6 @@ fn create_route_table() -> selium_wire::Result<(u64, RouteTable)> {
     Ok((region_id, table))
 }
 
-/// Publishes an owned listener/region directly into the registry. Discovery
-/// cannot call its own RPC listener from its entrypoint without self-joining
-/// its reactor, so it performs the same canonical-then-named admission steps
-/// locally, still mediated by host ownership and the exact route claim.
-fn publish_owned_route(
-    store: &mut DiscoveryStore,
-    class: ResourceClass,
-    resource_id: u64,
-    route: &str,
-) -> Result<(), String> {
-    let process_id = selium_guest::process_id();
-    let authority = selium_guest::resource_authority(process_id, class.clone(), resource_id)
-        .map_err(|error| format!("authority query failed for {route}: {error}"))?;
-    if !authority.owned {
-        return Err(format!(
-            "host authority does not assign {class:?} {resource_id} to discovery"
-        ));
-    }
-    let canonical = ResourceTarget {
-        uri: uri::resource_uri(
-            authority.tenant.as_deref().unwrap_or_default(),
-            class.clone(),
-            resource_id,
-        ),
-        host_id: String::new(),
-        resource_id,
-        interface: None,
-        tenant: authority.tenant.clone(),
-        class: class.clone(),
-        labels: Vec::new(),
-    };
-    let response = store.apply_register(process_id, None, canonical, &authority, false, false);
-    if !matches!(response, DiscoveryResponse::Registered) {
-        return Err(format!("canonical publication refused: {response:?}"));
-    }
-
-    let claim_held = selium_guest::process_capability_for_uri(
-        process_id,
-        Capability::RouteClaim,
-        Some(route.to_string()),
-    )
-    .map_err(|error| format!("route claim query failed for {route}: {error}"))?;
-    let target = ResourceTarget {
-        uri: route.to_string(),
-        host_id: String::new(),
-        resource_id,
-        interface: None,
-        tenant: None,
-        class,
-        labels: Vec::new(),
-    };
-    let response = store.apply_register(process_id, None, target, &authority, claim_held, false);
-    if !matches!(response, DiscoveryResponse::Registered) {
-        return Err(format!("named route publication refused: {response:?}"));
-    }
-    Ok(())
-}
-
 /// Response used when the caller's tenant scope could not be verified
 /// (fail-closed): reads disclose nothing, writes are refused. A tenant
 /// *absence* (verified `None`, i.e. a root/system principal) is legitimate
@@ -1508,6 +1450,64 @@ async fn lease_sweep_loop(store: Arc<Mutex<DiscoveryStore>>, route_table: Arc<Ro
             selium_guest::warn!("discovery route table sync failed: {error}");
         }
     }
+}
+
+/// Publishes an owned listener/region directly into the registry. Discovery
+/// cannot call its own RPC listener from its entrypoint without self-joining
+/// its reactor, so it performs the same canonical-then-named admission steps
+/// locally, still mediated by host ownership and the exact route claim.
+fn publish_owned_route(
+    store: &mut DiscoveryStore,
+    class: ResourceClass,
+    resource_id: u64,
+    route: &str,
+) -> Result<(), String> {
+    let process_id = selium_guest::process_id();
+    let authority = selium_guest::resource_authority(process_id, class.clone(), resource_id)
+        .map_err(|error| format!("authority query failed for {route}: {error}"))?;
+    if !authority.owned {
+        return Err(format!(
+            "host authority does not assign {class:?} {resource_id} to discovery"
+        ));
+    }
+    let canonical = ResourceTarget {
+        uri: uri::resource_uri(
+            authority.tenant.as_deref().unwrap_or_default(),
+            class.clone(),
+            resource_id,
+        ),
+        host_id: String::new(),
+        resource_id,
+        interface: None,
+        tenant: authority.tenant.clone(),
+        class: class.clone(),
+        labels: Vec::new(),
+    };
+    let response = store.apply_register(process_id, None, canonical, &authority, false, false);
+    if !matches!(response, DiscoveryResponse::Registered) {
+        return Err(format!("canonical publication refused: {response:?}"));
+    }
+
+    let claim_held = selium_guest::process_capability_for_uri(
+        process_id,
+        Capability::RouteClaim,
+        Some(route.to_string()),
+    )
+    .map_err(|error| format!("route claim query failed for {route}: {error}"))?;
+    let target = ResourceTarget {
+        uri: route.to_string(),
+        host_id: String::new(),
+        resource_id,
+        interface: None,
+        tenant: None,
+        class,
+        labels: Vec::new(),
+    };
+    let response = store.apply_register(process_id, None, target, &authority, claim_held, false);
+    if !matches!(response, DiscoveryResponse::Registered) {
+        return Err(format!("named route publication refused: {response:?}"));
+    }
+    Ok(())
 }
 
 /// Reports expected claims that have no live registration.

@@ -20,91 +20,6 @@ mod spine_common;
 const DOMAIN: &str = "replacement.example";
 const TENANT: &str = "acme";
 
-// scenario: addressing/advisory-domain-to-tenant-table/mapping-survives-restart
-// scenario: selium-identity/durable-state-and-replay/restart-replays-registries
-#[test]
-#[ignore = "requires discovery, store, identity and discovery-probe WASM guests"]
-fn identity_domains_converge_on_a_replacement_discovery_listener() {
-    let state = StateRoot::new("discovery-replacement");
-    let runtime = runtime_in_state_root(&state);
-    seed_domain(&runtime);
-
-    let first = runtime
-        .bootstrap_system_guests(RuntimeConfig {
-            start_discovery: true,
-            system_guests: vec![
-                discovery_descriptor(read_wasm("selium-discovery", "selium_discovery.wasm")),
-                store_descriptor(vec!["discovery".to_string()]),
-                identity_descriptor(read_wasm("selium-identity", "selium_identity.wasm")),
-            ],
-            state_dir: state.config_dir(),
-        })
-        .expect("bootstrap original discovery and identity");
-    let original = find(&first, "discovery");
-    let identity = find(&first, "identity");
-    let original_listener = runtime
-        .discovery_listener_shared_id()
-        .expect("original discovery listener");
-    let original_domains = probe(&runtime, "original-domains", "", 13);
-    wait_for_logs(
-        &runtime,
-        original_domains,
-        &[(&format!("domains: {DOMAIN}={TENANT}"), 1)],
-        CONVERGENCE_BOUND,
-    );
-    runtime
-        .stop_process(original_domains)
-        .expect("stop original domains probe");
-
-    runtime.stop_process(original).expect("stop discovery");
-    let replacement = runtime
-        .bootstrap_system_guests(RuntimeConfig {
-            start_discovery: true,
-            system_guests: vec![discovery_descriptor(read_wasm(
-                "selium-discovery",
-                "selium_discovery.wasm",
-            ))],
-            state_dir: state.config_dir(),
-        })
-        .expect("bootstrap replacement discovery");
-    let replacement = find(&replacement, "discovery");
-    let replacement_listener = runtime
-        .discovery_listener_shared_id()
-        .expect("replacement discovery listener");
-    assert_ne!(replacement_listener, original_listener);
-
-    // The published route resolves to the actual replacement queue, rather
-    // than merely updating runtime-private bootstrap state.
-    let resolver = probe(&runtime, "discovery-route-resolver", "sel:///discovery", 3);
-    wait_for_logs(
-        &runtime,
-        resolver,
-        &[(
-            &format!("resolver: found sel:///discovery {replacement_listener}"),
-            1,
-        )],
-        CONVERGENCE_BOUND,
-    );
-
-    // Identity never restarted. Its durable registry must arrive through a
-    // fresh discovery session to the replacement listener.
-    assert!(runtime.is_guest_resident(identity));
-    let domains = probe(&runtime, "replacement-domains", "", 13);
-    wait_for_logs(
-        &runtime,
-        domains,
-        &[(&format!("domains: {DOMAIN}={TENANT}"), 1)],
-        CONVERGENCE_BOUND,
-    );
-
-    drop(runtime.stop_process(domains));
-    drop(runtime.stop_process(replacement));
-    drop(runtime.stop_process(identity));
-    for guest in first.guests {
-        drop(runtime.stop_process(guest.process_id));
-    }
-}
-
 #[test]
 #[ignore = "requires discovery and discovery-probe WASM guests with the connector resolvers"]
 fn connector_resolvers_converge_on_a_replacement_discovery_listener() {
@@ -230,6 +145,100 @@ fn connector_resolvers_converge_on_a_replacement_discovery_listener() {
     drop(runtime.stop_process(replacement_discovery));
 }
 
+fn find(report: &selium_runtime::BootstrapReport, name: &str) -> u64 {
+    report
+        .guests
+        .iter()
+        .find(|guest| guest.name == name)
+        .unwrap_or_else(|| panic!("bootstrap report contains {name}"))
+        .process_id
+}
+
+// scenario: addressing/advisory-domain-to-tenant-table/mapping-survives-restart
+// scenario: selium-identity/durable-state-and-replay/restart-replays-registries
+#[test]
+#[ignore = "requires discovery, store, identity and discovery-probe WASM guests"]
+fn identity_domains_converge_on_a_replacement_discovery_listener() {
+    let state = StateRoot::new("discovery-replacement");
+    let runtime = runtime_in_state_root(&state);
+    seed_domain(&runtime);
+
+    let first = runtime
+        .bootstrap_system_guests(RuntimeConfig {
+            start_discovery: true,
+            system_guests: vec![
+                discovery_descriptor(read_wasm("selium-discovery", "selium_discovery.wasm")),
+                store_descriptor(vec!["discovery".to_string()]),
+                identity_descriptor(read_wasm("selium-identity", "selium_identity.wasm")),
+            ],
+            state_dir: state.config_dir(),
+        })
+        .expect("bootstrap original discovery and identity");
+    let original = find(&first, "discovery");
+    let identity = find(&first, "identity");
+    let original_listener = runtime
+        .discovery_listener_shared_id()
+        .expect("original discovery listener");
+    let original_domains = probe(&runtime, "original-domains", "", 13);
+    wait_for_logs(
+        &runtime,
+        original_domains,
+        &[(&format!("domains: {DOMAIN}={TENANT}"), 1)],
+        CONVERGENCE_BOUND,
+    );
+    runtime
+        .stop_process(original_domains)
+        .expect("stop original domains probe");
+
+    runtime.stop_process(original).expect("stop discovery");
+    let replacement = runtime
+        .bootstrap_system_guests(RuntimeConfig {
+            start_discovery: true,
+            system_guests: vec![discovery_descriptor(read_wasm(
+                "selium-discovery",
+                "selium_discovery.wasm",
+            ))],
+            state_dir: state.config_dir(),
+        })
+        .expect("bootstrap replacement discovery");
+    let replacement = find(&replacement, "discovery");
+    let replacement_listener = runtime
+        .discovery_listener_shared_id()
+        .expect("replacement discovery listener");
+    assert_ne!(replacement_listener, original_listener);
+
+    // The published route resolves to the actual replacement queue, rather
+    // than merely updating runtime-private bootstrap state.
+    let resolver = probe(&runtime, "discovery-route-resolver", "sel:///discovery", 3);
+    wait_for_logs(
+        &runtime,
+        resolver,
+        &[(
+            &format!("resolver: found sel:///discovery {replacement_listener}"),
+            1,
+        )],
+        CONVERGENCE_BOUND,
+    );
+
+    // Identity never restarted. Its durable registry must arrive through a
+    // fresh discovery session to the replacement listener.
+    assert!(runtime.is_guest_resident(identity));
+    let domains = probe(&runtime, "replacement-domains", "", 13);
+    wait_for_logs(
+        &runtime,
+        domains,
+        &[(&format!("domains: {DOMAIN}={TENANT}"), 1)],
+        CONVERGENCE_BOUND,
+    );
+
+    drop(runtime.stop_process(domains));
+    drop(runtime.stop_process(replacement));
+    drop(runtime.stop_process(identity));
+    for guest in first.guests {
+        drop(runtime.stop_process(guest.process_id));
+    }
+}
+
 fn probe(runtime: &Runtime, name: &str, route: &str, role: u64) -> u64 {
     probe_with_claims(runtime, name, route, role, &[])
 }
@@ -304,13 +313,4 @@ fn seed_domain(runtime: &Runtime) {
         .append(volume.local_id, &framed)
         .expect("append domain record");
     volumes.sync(volume.local_id).expect("sync domain record");
-}
-
-fn find(report: &selium_runtime::BootstrapReport, name: &str) -> u64 {
-    report
-        .guests
-        .iter()
-        .find(|guest| guest.name == name)
-        .unwrap_or_else(|| panic!("bootstrap report contains {name}"))
-        .process_id
 }

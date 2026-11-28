@@ -35,28 +35,6 @@ pub(crate) struct LoadedGuest {
     pub(crate) entrypoint_results: Vec<WasmValue>,
 }
 
-/// Validates the passive module declaration before instantiation, start
-/// functions, entrypoints, or hostcall request decoding can run.
-pub(crate) fn negotiate_abi_version(probe: &crate::module_probe::ModuleProbe) -> Result<()> {
-    use crate::module_probe::AbiVersionDeclaration;
-
-    if !probe.uses_hostcalls {
-        return Ok(());
-    }
-    match probe.abi_version {
-        AbiVersionDeclaration::Version(selium_abi::SELIUM_ABI_VERSION) => Ok(()),
-        AbiVersionDeclaration::Version(guest) => Err(Error::AbiVersionMismatch {
-            host: selium_abi::SELIUM_ABI_VERSION,
-            guest,
-        }),
-        AbiVersionDeclaration::Missing | AbiVersionDeclaration::Invalid => {
-            Err(Error::MissingAbiNegotiation {
-                host: selium_abi::SELIUM_ABI_VERSION,
-            })
-        }
-    }
-}
-
 impl Runtime {
     /// Boots all configured system guests in declaration order, in a single
     /// pass.
@@ -471,6 +449,28 @@ impl Runtime {
     pub(crate) fn rollback_bootstrapped(&self, report: &BootstrapReport) {
         for guest in report.guests.iter().rev() {
             drop(self.stop_process(guest.process_id));
+        }
+    }
+}
+
+/// Validates the passive module declaration before instantiation, start
+/// functions, entrypoints, or hostcall request decoding can run.
+pub(crate) fn negotiate_abi_version(probe: &crate::module_probe::ModuleProbe) -> Result<()> {
+    use crate::module_probe::AbiVersionDeclaration;
+
+    if !probe.uses_hostcalls {
+        return Ok(());
+    }
+    match probe.abi_version {
+        AbiVersionDeclaration::Version(selium_abi::SELIUM_ABI_VERSION) => Ok(()),
+        AbiVersionDeclaration::Version(guest) => Err(Error::AbiVersionMismatch {
+            host: selium_abi::SELIUM_ABI_VERSION,
+            guest,
+        }),
+        AbiVersionDeclaration::Missing | AbiVersionDeclaration::Invalid => {
+            Err(Error::MissingAbiNegotiation {
+                host: selium_abi::SELIUM_ABI_VERSION,
+            })
         }
     }
 }

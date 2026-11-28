@@ -4,13 +4,13 @@
 //! or a pid it owns. Reads are gated by `GuestLogRead` and merge the legacy
 //! log vector with the process's log channel.
 
+use super::HostOperationState;
 use selium_abi::{
     AbiError, AbiErrorCode, Capability, GuestLogEntry, HostcallOutput, ProcessId, ResourceClass,
     ResourceIdentity, SharedResourceId,
 };
 use selium_service::{FlatMsg, log::LogRecord};
 
-use super::HostOperationState;
 use crate::{Runtime, error::kernel_error};
 
 impl Runtime {

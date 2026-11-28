@@ -59,6 +59,45 @@ impl Drop for TempRoot {
     }
 }
 
+/// A crash that corrupts a record already written must stop replay before it:
+/// the CRC is the boundary between "durable" and "discard".
+#[test]
+#[ignore = "crash-consistency lane: run nightly via scripts/gate.sh --soak"]
+fn format_corrupt_record_is_discarded_not_replayed() {
+    let root = TempRoot::new("crash-corrupt");
+    let kernel = Kernel::with_state_dir(11, root.path());
+    let volumes = kernel.volumes();
+
+    let records: Vec<Record> = (1..=3).map(record).collect();
+    let mut full = Vec::new();
+    for record in &records {
+        full.extend_from_slice(&format::frame(&format::encode_record(record)));
+    }
+
+    let name = format::log_volume("crash-corrupt", 0);
+    let clean = write_and_restart(&volumes, &name, &full);
+    let (frames, _end) = format::scan_frames(&clean);
+    let third_start = frames[0].len() + frames[1].len() + 2 * 8;
+
+    // Flip one payload byte of the third record: a crash that landed a bad
+    // sector rather than a short write.
+    let mut corrupt = full.clone();
+    let victim = third_start + 8 + 4;
+    corrupt[victim] ^= 0xFF;
+    let corrupt_name = format::log_volume("crash-corrupt", 1);
+    let corrupt = write_and_restart(&volumes, &corrupt_name, &corrupt);
+
+    assert_eq!(
+        replay(&corrupt),
+        records[..2],
+        "a checksum failure discards that record and everything after it"
+    );
+    assert!(
+        format::torn_tail(&corrupt).is_some(),
+        "a corrupt record is reported as a torn tail, not silently skipped"
+    );
+}
+
 /// The manifest publish is the durable decision point for a blob: a crash
 /// before it completes must leave the previous manifest as the visible state.
 #[test]
@@ -111,45 +150,6 @@ fn format_torn_manifest_publish_keeps_the_previous_record() {
             ("leaf".to_string(), "blob-two".to_string()),
         ],
         "after trimming, a retried publish lands as the second complete frame"
-    );
-}
-
-/// A crash that corrupts a record already written must stop replay before it:
-/// the CRC is the boundary between "durable" and "discard".
-#[test]
-#[ignore = "crash-consistency lane: run nightly via scripts/gate.sh --soak"]
-fn format_corrupt_record_is_discarded_not_replayed() {
-    let root = TempRoot::new("crash-corrupt");
-    let kernel = Kernel::with_state_dir(11, root.path());
-    let volumes = kernel.volumes();
-
-    let records: Vec<Record> = (1..=3).map(record).collect();
-    let mut full = Vec::new();
-    for record in &records {
-        full.extend_from_slice(&format::frame(&format::encode_record(record)));
-    }
-
-    let name = format::log_volume("crash-corrupt", 0);
-    let clean = write_and_restart(&volumes, &name, &full);
-    let (frames, _end) = format::scan_frames(&clean);
-    let third_start = frames[0].len() + frames[1].len() + 2 * 8;
-
-    // Flip one payload byte of the third record: a crash that landed a bad
-    // sector rather than a short write.
-    let mut corrupt = full.clone();
-    let victim = third_start + 8 + 4;
-    corrupt[victim] ^= 0xFF;
-    let corrupt_name = format::log_volume("crash-corrupt", 1);
-    let corrupt = write_and_restart(&volumes, &corrupt_name, &corrupt);
-
-    assert_eq!(
-        replay(&corrupt),
-        records[..2],
-        "a checksum failure discards that record and everything after it"
-    );
-    assert!(
-        format::torn_tail(&corrupt).is_some(),
-        "a corrupt record is reported as a torn tail, not silently skipped"
     );
 }
 

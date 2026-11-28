@@ -66,6 +66,7 @@ fn bootstrap_one(
         })
         .expect("bootstrap extra guest")
 }
+
 // scenario: selium-store/store-guest-crate/store-bootstraps-from-descriptor
 // scenario: selium-store/served-typed-store-surface/serving-route-registered
 

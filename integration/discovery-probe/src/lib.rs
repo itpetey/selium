@@ -49,8 +49,14 @@ const READY_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 const READY_TIMEOUT_BOUND: std::time::Duration = std::time::Duration::from_millis(500);
 /// Register a reserved handler route under a host-provisioned claim.
 const ROLE_CLAIM_ROUTE: u64 = 7;
+/// Publish one process-backed route for the connector resolver test.
+const ROLE_CONNECTOR_PROVIDER: u64 = 14;
+/// Resolve HTTP and QUIC routes until their providers are replaced.
+const ROLE_CONNECTOR_RESOLVER: u64 = 15;
 /// Watch a route and log every change.
 const ROLE_CONSUMER: u64 = 2;
+/// List the discovery service's durable domain mappings and stay resident.
+pub const ROLE_DOMAINS: u64 = 13;
 /// Try to register a reserved root route without its claim.
 const ROLE_FORGE: u64 = 6;
 /// Register a route (SDK path, with lease renewal) and stay resident.
@@ -73,12 +79,6 @@ const ROLE_RESOLVER_UNTIL_GONE: u64 = 8;
 /// host (armed through the runtime's test fault seam), then report whether
 /// either route was published.
 const ROLE_SERVE_DECLARATION_FAILS: u64 = 12;
-/// List the discovery service's durable domain mappings and stay resident.
-pub const ROLE_DOMAINS: u64 = 13;
-/// Publish one process-backed route for the connector resolver test.
-const ROLE_CONNECTOR_PROVIDER: u64 = 14;
-/// Resolve HTTP and QUIC routes until their providers are replaced.
-const ROLE_CONNECTOR_RESOLVER: u64 = 15;
 /// Register, then crash (a trap, not a graceful exit).
 const ROLE_TRAP_AFTER_REGISTER: u64 = 5;
 
@@ -98,111 +98,6 @@ async fn claim_route(ctx: &mut Context, uri: &str) -> anyhow::Result<()> {
         DiscoveryResponse::Registered => info!("claim: registered {uri}"),
         other => info!("claim: refused {uri} {other:?}"),
     }
-    park().await
-}
-
-/// Watches `uri` and logs every event, forever.
-async fn consumer(ctx: &mut Context, uri: &str) -> anyhow::Result<()> {
-    let mut watch = ctx
-        .watch(uri)
-        .await
-        .with_context(|| format!("consumer: watch {uri}"))?;
-    info!("consumer: watching {uri}");
-
-    loop {
-        match watch.next().await.context("consumer: watch")? {
-            RouteEvent::Appeared(target) => {
-                info!("consumer: appeared {uri} {}", target.resource_id);
-            }
-            RouteEvent::Replaced(target) => {
-                info!("consumer: replaced {uri} {}", target.resource_id);
-            }
-            RouteEvent::Revoked => {
-                info!("consumer: revoked {uri}");
-            }
-        }
-    }
-}
-
-#[entrypoint]
-async fn discovery_probe(mut ctx: Context, route: (u64, u64), mode: u64) -> anyhow::Result<()> {
-    drop(selium_guest::log::init());
-    match mode {
-        ROLE_REGION => {
-            info!(guest = "discovery-probe", "booting");
-
-            // Allocate a shared-memory channel. The host records its authority
-            // synchronously; the owner (not the runtime) publishes any
-            // registration for it.
-            let channel = Channel::create(PROBE_CHANNEL_CAPACITY, ChannelBackpressure::Park)?;
-            info!(region_id = channel.region_id(), "probe: region allocated");
-
-            info!("guest ready");
-            // Stay resident: the test drains this guest's log channel and then
-            // stops the process to assert revocation. A guest that returns
-            // immediately may be reaped (taking its log channel) before the
-            // lines are read.
-            park().await
-        }
-        ROLE_PROVIDER => provider(&mut ctx, route_uri(route)).await,
-        ROLE_CONSUMER => consumer(&mut ctx, route_uri(route)).await,
-        ROLE_RESOLVER => resolver(&mut ctx, route_uri(route)).await,
-        ROLE_REGISTER_NO_RENEW => register_no_renew(&mut ctx, route_uri(route)).await,
-        ROLE_TRAP_AFTER_REGISTER => trap_after_register(&mut ctx, route_uri(route)).await,
-        ROLE_FORGE => forge(&mut ctx, route_uri(route)).await,
-        ROLE_CLAIM_ROUTE => claim_route(&mut ctx, route_uri(route)).await,
-        ROLE_RESOLVER_UNTIL_GONE => resolver_until_gone(&mut ctx, route_uri(route)).await,
-        ROLE_READY => ready(&mut ctx, route_uri(route), READY_BOUND).await,
-        ROLE_READY_TIMEOUT => ready(&mut ctx, route_uri(route), READY_TIMEOUT_BOUND).await,
-        ROLE_READY_MISS => ready_miss(&mut ctx, route_uri(route)).await,
-        ROLE_SERVE_DECLARATION_FAILS => serve_declaration_fails(&mut ctx).await,
-        ROLE_DOMAINS => domains(&mut ctx).await,
-        ROLE_CONNECTOR_PROVIDER => connector_provider(&mut ctx, route_uri(route)).await,
-        ROLE_CONNECTOR_RESOLVER => connector_resolvers(ctx).await,
-        other => bail!("discovery-probe: unknown mode {other}"),
-    }
-}
-
-/// Tries to register a reserved root route without holding its claim.
-async fn forge(ctx: &mut Context, uri: &str) -> anyhow::Result<()> {
-    let channel = Channel::create(PROBE_CHANNEL_CAPACITY, ChannelBackpressure::Park)
-        .context("forge: create channel")?;
-    let target = region_target(uri, channel.region_id());
-    match request_register(ctx, uri, target, true).await? {
-        DiscoveryResponse::Registered => info!("forge: registered {uri} (unexpected)"),
-        other => info!("forge: refused {uri} {other:?}"),
-    }
-    Ok(())
-}
-
-/// Stays resident without doing work; the entrypoint is a service.
-async fn park() -> anyhow::Result<()> {
-    loop {
-        let now = selium_guest::Instant::now().context("park: clock")?;
-        let deadline = now
-            .checked_add(PROVIDER_PARK)
-            .unwrap_or(selium_guest::Instant::MAX);
-        selium_guest::Timer::new(deadline).await?;
-    }
-}
-
-/// Registers `uri` in the registry (with the SDK's lease renewal) and stays
-/// resident as its provider.
-async fn provider(ctx: &mut Context, uri: &str) -> anyhow::Result<()> {
-    let channel = Channel::create(PROBE_CHANNEL_CAPACITY, ChannelBackpressure::Park)
-        .context("provider: create channel")?;
-    let resource_id = channel.region_id();
-    let target = region_target(uri, resource_id);
-
-    // Registering immediately after minting the region must be admitted on the
-    // first attempt: the registry asks the host whether this process owns the
-    // target, rather than waiting for its own Tier-1 view to catch up. This
-    // fixture deliberately does *not* retry, so a regression in that admission
-    // path shows up here as a failed provider rather than as a slow one.
-    ctx.register(uri, target)
-        .await
-        .map_err(|error| anyhow::anyhow!("provider: register {uri}: {error}"))?;
-    info!("provider: registered {uri} {resource_id}");
     park().await
 }
 
@@ -298,6 +193,126 @@ async fn connector_resolvers(ctx: Context) -> anyhow::Result<()> {
     }
 }
 
+/// Watches `uri` and logs every event, forever.
+async fn consumer(ctx: &mut Context, uri: &str) -> anyhow::Result<()> {
+    let mut watch = ctx
+        .watch(uri)
+        .await
+        .with_context(|| format!("consumer: watch {uri}"))?;
+    info!("consumer: watching {uri}");
+
+    loop {
+        match watch.next().await.context("consumer: watch")? {
+            RouteEvent::Appeared(target) => {
+                info!("consumer: appeared {uri} {}", target.resource_id);
+            }
+            RouteEvent::Replaced(target) => {
+                info!("consumer: replaced {uri} {}", target.resource_id);
+            }
+            RouteEvent::Revoked => {
+                info!("consumer: revoked {uri}");
+            }
+        }
+    }
+}
+
+#[entrypoint]
+async fn discovery_probe(mut ctx: Context, route: (u64, u64), mode: u64) -> anyhow::Result<()> {
+    drop(selium_guest::log::init());
+    match mode {
+        ROLE_REGION => {
+            info!(guest = "discovery-probe", "booting");
+
+            // Allocate a shared-memory channel. The host records its authority
+            // synchronously; the owner (not the runtime) publishes any
+            // registration for it.
+            let channel = Channel::create(PROBE_CHANNEL_CAPACITY, ChannelBackpressure::Park)?;
+            info!(region_id = channel.region_id(), "probe: region allocated");
+
+            info!("guest ready");
+            // Stay resident: the test drains this guest's log channel and then
+            // stops the process to assert revocation. A guest that returns
+            // immediately may be reaped (taking its log channel) before the
+            // lines are read.
+            park().await
+        }
+        ROLE_PROVIDER => provider(&mut ctx, route_uri(route)).await,
+        ROLE_CONSUMER => consumer(&mut ctx, route_uri(route)).await,
+        ROLE_RESOLVER => resolver(&mut ctx, route_uri(route)).await,
+        ROLE_REGISTER_NO_RENEW => register_no_renew(&mut ctx, route_uri(route)).await,
+        ROLE_TRAP_AFTER_REGISTER => trap_after_register(&mut ctx, route_uri(route)).await,
+        ROLE_FORGE => forge(&mut ctx, route_uri(route)).await,
+        ROLE_CLAIM_ROUTE => claim_route(&mut ctx, route_uri(route)).await,
+        ROLE_RESOLVER_UNTIL_GONE => resolver_until_gone(&mut ctx, route_uri(route)).await,
+        ROLE_READY => ready(&mut ctx, route_uri(route), READY_BOUND).await,
+        ROLE_READY_TIMEOUT => ready(&mut ctx, route_uri(route), READY_TIMEOUT_BOUND).await,
+        ROLE_READY_MISS => ready_miss(&mut ctx, route_uri(route)).await,
+        ROLE_SERVE_DECLARATION_FAILS => serve_declaration_fails(&mut ctx).await,
+        ROLE_DOMAINS => domains(&mut ctx).await,
+        ROLE_CONNECTOR_PROVIDER => connector_provider(&mut ctx, route_uri(route)).await,
+        ROLE_CONNECTOR_RESOLVER => connector_resolvers(ctx).await,
+        other => bail!("discovery-probe: unknown mode {other}"),
+    }
+}
+
+/// Lists every domain mapping returned by the current discovery listener.
+async fn domains(ctx: &mut Context) -> anyhow::Result<()> {
+    loop {
+        let domains = ctx.load_domains().await.context("domains: list")?;
+        for (domain, tenant) in domains.entries() {
+            info!("domains: {domain}={tenant}");
+        }
+        let now = selium_guest::Instant::now().context("domains: clock")?;
+        let deadline = now
+            .checked_add(std::time::Duration::from_millis(250))
+            .unwrap_or(selium_guest::Instant::MAX);
+        selium_guest::Timer::new(deadline).await?;
+    }
+}
+
+/// Tries to register a reserved root route without holding its claim.
+async fn forge(ctx: &mut Context, uri: &str) -> anyhow::Result<()> {
+    let channel = Channel::create(PROBE_CHANNEL_CAPACITY, ChannelBackpressure::Park)
+        .context("forge: create channel")?;
+    let target = region_target(uri, channel.region_id());
+    match request_register(ctx, uri, target, true).await? {
+        DiscoveryResponse::Registered => info!("forge: registered {uri} (unexpected)"),
+        other => info!("forge: refused {uri} {other:?}"),
+    }
+    Ok(())
+}
+
+/// Stays resident without doing work; the entrypoint is a service.
+async fn park() -> anyhow::Result<()> {
+    loop {
+        let now = selium_guest::Instant::now().context("park: clock")?;
+        let deadline = now
+            .checked_add(PROVIDER_PARK)
+            .unwrap_or(selium_guest::Instant::MAX);
+        selium_guest::Timer::new(deadline).await?;
+    }
+}
+
+/// Registers `uri` in the registry (with the SDK's lease renewal) and stays
+/// resident as its provider.
+async fn provider(ctx: &mut Context, uri: &str) -> anyhow::Result<()> {
+    let channel = Channel::create(PROBE_CHANNEL_CAPACITY, ChannelBackpressure::Park)
+        .context("provider: create channel")?;
+    let resource_id = channel.region_id();
+    let target = region_target(uri, resource_id);
+
+    // Registering immediately after minting the region must be admitted on the
+    // first attempt: the registry asks the host whether this process owns the
+    // target, rather than waiting for its own Tier-1 view to catch up. This
+    // fixture deliberately does *not* retry, so a regression in that admission
+    // path shows up here as a failed provider rather than as a slow one.
+    ctx.register(uri, target)
+        .await
+        .map_err(|error| anyhow::anyhow!("provider: register {uri}: {error}"))?;
+    info!("provider: registered {uri} {resource_id}");
+    park().await
+}
+
 /// Converges on `uri` through the bounded watch-driven readiness path.
 ///
 /// Logs the resolved resource on success, or the typed timeout on expiry. A
@@ -375,21 +390,6 @@ async fn request_register(
         })
         .await
         .context("register: discovery request")
-}
-
-/// Lists every domain mapping returned by the current discovery listener.
-async fn domains(ctx: &mut Context) -> anyhow::Result<()> {
-    loop {
-        let domains = ctx.load_domains().await.context("domains: list")?;
-        for (domain, tenant) in domains.entries() {
-            info!("domains: {domain}={tenant}");
-        }
-        let now = selium_guest::Instant::now().context("domains: clock")?;
-        let deadline = now
-            .checked_add(std::time::Duration::from_millis(250))
-            .unwrap_or(selium_guest::Instant::MAX);
-        selium_guest::Timer::new(deadline).await?;
-    }
 }
 
 /// Resolves `uri` once and logs the observable outcome.

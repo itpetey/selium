@@ -1,5 +1,7 @@
 //! Hostcall request/output envelopes and completion states.
 
+use rkyv::{Archive, Deserialize, Serialize};
+
 use crate::{
     AbiError, ActivityEvent, AttachDeclarationScope, Capability, CapabilityGrant, GuestLogEntry,
     HostQueueDescriptor, LocalResourceId, MeteringObservation, ModuleSource, OperationId,
@@ -7,7 +9,6 @@ use crate::{
     ResourceAuthority, ResourceClass, ResourceKind, SharedRegionDescriptor, SharedResourceId,
     TaskId, VolumeDescriptor,
 };
-use rkyv::{Archive, Deserialize, Serialize};
 
 /// Host operation requested by a guest.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]

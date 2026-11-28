@@ -43,6 +43,14 @@ pub use selium_abi::{
 };
 // Re-export service message types and encoding types.
 pub use selium_guest_macros::{entrypoint, pattern_interface, schema};
+// Re-export transport-agnostic memory primitives.
+pub use selium_memory::{RING_HEADER_SIZE, RegionMapping, SHARED_REGION_MAGIC, WASM_PAGE_SIZE};
+pub use selium_service::{
+    DiscoveryRequest, DiscoveryResponse, FieldEncoder, FlatMsg, HasSchema, InterfaceMetadata,
+    ResourceTarget, SchemaDescriptor,
+    codec::{decode_typed, encode_typed},
+    log::{LogField, LogLevel, LogRecord, LogSpan},
+};
 // Principal channel and messaging-pattern surface: a first guest should not
 // need to depend on the lower transport crates directly.
 pub use selium_shm::{
@@ -53,14 +61,6 @@ pub use selium_shm::{
 pub use selium_wire::{
     FrameCodec, FramedRead, FramedWrite, LiveTable, LiveTableMessage, LiveTableRecord,
     LiveTableView, Publisher, Subscriber, TableWriterAuthority,
-};
-// Re-export transport-agnostic memory primitives.
-pub use selium_memory::{RING_HEADER_SIZE, RegionMapping, SHARED_REGION_MAGIC, WASM_PAGE_SIZE};
-pub use selium_service::{
-    DiscoveryRequest, DiscoveryResponse, FieldEncoder, FlatMsg, HasSchema, InterfaceMetadata,
-    ResourceTarget, SchemaDescriptor,
-    codec::{decode_typed, encode_typed},
-    log::{LogField, LogLevel, LogRecord, LogSpan},
 };
 pub use tracing::{debug, error, info, trace, warn};
 
@@ -81,6 +81,20 @@ mod store;
 pub mod time;
 pub mod volume;
 mod watch;
+
+/// Tracks whether this SDK installed the ambient provider. The provider itself
+/// is a process-global trait object with no identity query, so this bit is what
+/// distinguishes idempotent re-entry from a conflicting preinstalled context.
+static GUEST_PROVIDER_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Advertises the guest ABI in a passive custom section. The runtime reads
+/// these bytes before instantiation, so negotiation cannot execute guest code
+/// or reach a host import. Keep the section name in sync with
+/// `selium_abi::SELIUM_ABI_VERSION_SECTION` (WASM attributes require a literal).
+#[cfg(target_family = "wasm")]
+#[used]
+#[unsafe(link_section = "selium_abi_version")]
+static SELIUM_ABI_VERSION_DECLARATION: [u8; 4] = selium_abi::SELIUM_ABI_VERSION.to_le_bytes();
 
 /// The multithreaded worker entry export: the runtime calls this on each
 /// dedicated OS worker thread of a multithreaded guest, passing the worker's
@@ -108,21 +122,6 @@ pub extern "C" fn __selium_guest_worker(worker_id: i32) -> i32 {
     let worker_id = u32::try_from(worker_id).unwrap_or(0);
     crate::async_runtime::worker_enter(worker_id, true)
 }
-
-/// Advertises the guest ABI in a passive custom section. The runtime reads
-/// these bytes before instantiation, so negotiation cannot execute guest code
-/// or reach a host import. Keep the section name in sync with
-/// `selium_abi::SELIUM_ABI_VERSION_SECTION` (WASM attributes require a literal).
-#[cfg(target_family = "wasm")]
-#[used]
-#[unsafe(link_section = "selium_abi_version")]
-static SELIUM_ABI_VERSION_DECLARATION: [u8; 4] = selium_abi::SELIUM_ABI_VERSION.to_le_bytes();
-
-/// Tracks whether this SDK installed the ambient provider. The provider itself
-/// is a process-global trait object with no identity query, so this bit is what
-/// distinguishes idempotent re-entry from a conflicting preinstalled context.
-static GUEST_PROVIDER_INSTALLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 /// Installs the hostcall-backed region provider and registers the mailbox
 /// reactor so the guest can allocate and share memory regions.

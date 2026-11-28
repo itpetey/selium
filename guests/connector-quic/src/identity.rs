@@ -35,6 +35,10 @@ use sha2::{Digest, Sha256};
 
 use crate::TlsError;
 
+/// Idle budget for a connection, sized for the interpreted handshake and for
+/// clients that legitimately pause between requests.
+const HANDSHAKE_IDLE_TIMEOUT_MS: u32 = 300_000;
+
 /// A single tenant's client-certification trust anchor + its verifier.
 pub struct ClientAnchor {
     tenant: String,
@@ -378,10 +382,6 @@ pub fn build_server_config(
 
     Ok(config)
 }
-
-/// Idle budget for a connection, sized for the interpreted handshake and for
-/// clients that legitimately pause between requests.
-const HANDSHAKE_IDLE_TIMEOUT_MS: u32 = 300_000;
 
 /// Builds a per-tenant client verifier from a single trust anchor.
 fn per_tenant_verifier(

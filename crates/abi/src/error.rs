@@ -69,6 +69,16 @@ pub enum HostcallPreambleError {
     },
 }
 
+impl AbiError {
+    /// Creates an ABI error with the supplied code and message.
+    pub fn new(code: AbiErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
 impl HostcallPreambleError {
     /// The structured ABI error this rejection is reported as.
     ///
@@ -77,15 +87,5 @@ impl HostcallPreambleError {
     /// host's log.
     pub fn to_abi_error(&self) -> AbiError {
         AbiError::new(AbiErrorCode::MalformedPayload, self.to_string())
-    }
-}
-
-impl AbiError {
-    /// Creates an ABI error with the supplied code and message.
-    pub fn new(code: AbiErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
     }
 }

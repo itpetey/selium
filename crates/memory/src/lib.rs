@@ -150,6 +150,14 @@ pub type GenerationWakeFn = fn(region_id: u64, new_generation: u64);
 /// Result type for selium-memory operations.
 pub type Result<T> = std::result::Result<T, MemoryError>;
 
+/// Alignment guaranteed for owned heap-backed mappings.
+///
+/// Backing storage must be aligned for the widest atomic the mapping exposes
+/// (`AtomicU64`), so that a mapping base plus any 8-byte-aligned offset is a
+/// valid atomic address. Using a plain `Vec<u8>` would only guarantee
+/// byte alignment and make safe atomic APIs depend on undocumented allocator
+/// behaviour.
+pub const BACKING_ALIGNMENT: usize = std::mem::align_of::<AtomicU64>();
 static GLOBAL_REGION_PROVIDER: OnceLock<Box<dyn RegionProvider>> = OnceLock::new();
 static ON_GENERATION_REGISTER: OnceLock<GenerationRegisterFn> = OnceLock::new();
 static ON_GENERATION_WAKE: OnceLock<GenerationWakeFn> = OnceLock::new();
@@ -272,15 +280,6 @@ pub struct Region {
     backend: Arc<dyn MappingBackend>,
 }
 
-/// Alignment guaranteed for owned heap-backed mappings.
-///
-/// Backing storage must be aligned for the widest atomic the mapping exposes
-/// (`AtomicU64`), so that a mapping base plus any 8-byte-aligned offset is a
-/// valid atomic address. Using a plain `Vec<u8>` would only guarantee
-/// byte alignment and make safe atomic APIs depend on undocumented allocator
-/// behaviour.
-pub const BACKING_ALIGNMENT: usize = std::mem::align_of::<AtomicU64>();
-
 /// Owned, atomically-aligned backing storage for heap-backed mappings.
 ///
 /// The buffer is zero-initialised, exposes raw byte access for the mapping
@@ -288,62 +287,6 @@ pub const BACKING_ALIGNMENT: usize = std::mem::align_of::<AtomicU64>();
 pub struct AlignedBuffer {
     ptr: NonNull<u8>,
     size: usize,
-}
-
-// SAFETY: `AlignedBuffer` owns its allocation exclusively; raw pointer access
-// through `MappingBackend` performs its own bounds and alignment checks.
-unsafe impl Send for AlignedBuffer {}
-// SAFETY: see `Send`. Concurrent atomic access uses the atomics themselves;
-// non-atomic access follows the caller's synchronisation contract.
-unsafe impl Sync for AlignedBuffer {}
-
-impl AlignedBuffer {
-    /// Allocates zeroed storage of `size` bytes with [`BACKING_ALIGNMENT`].
-    pub fn zeroed(size: u64) -> Result<Self> {
-        let size = usize::try_from(size).map_err(|_error| MemoryError::CapacityExceeded)?;
-        let layout = Layout::from_size_align(size.max(1), BACKING_ALIGNMENT)
-            .map_err(|_error| MemoryError::InvalidLayout)?;
-        // SAFETY: `layout` has a non-zero size.
-        let ptr = unsafe { alloc_zeroed(layout) };
-        let ptr = NonNull::new(ptr).ok_or_else(|| {
-            MemoryError::Other("failed to allocate aligned region backing".to_string())
-        })?;
-        Ok(Self { ptr, size })
-    }
-
-    /// Returns the logical length of the buffer in bytes.
-    pub fn len(&self) -> usize {
-        self.size
-    }
-
-    /// Returns whether the buffer is empty.
-    pub fn is_empty(&self) -> bool {
-        self.size == 0
-    }
-
-    /// Returns a raw pointer to the start of the allocation.
-    pub fn as_ptr(&self) -> *mut u8 {
-        self.ptr.as_ptr()
-    }
-}
-
-impl Debug for AlignedBuffer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AlignedBuffer")
-            .field("ptr", &self.ptr)
-            .field("size", &self.size)
-            .finish()
-    }
-}
-
-impl Drop for AlignedBuffer {
-    fn drop(&mut self) {
-        // SAFETY: the layout is identical to the one used in `zeroed`.
-        let layout =
-            unsafe { Layout::from_size_align_unchecked(self.size.max(1), BACKING_ALIGNMENT) };
-        // SAFETY: `ptr` was allocated with `layout` and is deallocated once.
-        unsafe { dealloc(self.ptr.as_ptr(), layout) };
-    }
 }
 
 /// Default, heap-backed region provider for native tests and in-process use.
@@ -441,6 +384,63 @@ impl Region {
     /// Creates a [`RegionMapping`] for this region.
     pub fn mapping(&self) -> RegionMapping {
         RegionMapping::new(self.backend.clone())
+    }
+}
+
+impl AlignedBuffer {
+    /// Allocates zeroed storage of `size` bytes with [`BACKING_ALIGNMENT`].
+    pub fn zeroed(size: u64) -> Result<Self> {
+        let size = usize::try_from(size).map_err(|_error| MemoryError::CapacityExceeded)?;
+        let layout = Layout::from_size_align(size.max(1), BACKING_ALIGNMENT)
+            .map_err(|_error| MemoryError::InvalidLayout)?;
+        // SAFETY: `layout` has a non-zero size.
+        let ptr = unsafe { alloc_zeroed(layout) };
+        let ptr = NonNull::new(ptr).ok_or_else(|| {
+            MemoryError::Other("failed to allocate aligned region backing".to_string())
+        })?;
+        Ok(Self { ptr, size })
+    }
+
+    /// Returns the logical length of the buffer in bytes.
+    pub fn len(&self) -> usize {
+        self.size
+    }
+
+    /// Returns whether the buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    /// Returns a raw pointer to the start of the allocation.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+}
+
+// SAFETY: `AlignedBuffer` owns its allocation exclusively; raw pointer access
+// through `MappingBackend` performs its own bounds and alignment checks.
+unsafe impl Send for AlignedBuffer {}
+
+// SAFETY: see `Send`. Concurrent atomic access uses the atomics themselves;
+// non-atomic access follows the caller's synchronisation contract.
+unsafe impl Sync for AlignedBuffer {}
+
+impl Debug for AlignedBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlignedBuffer")
+            .field("ptr", &self.ptr)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl Drop for AlignedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: the layout is identical to the one used in `zeroed`.
+        let layout =
+            unsafe { Layout::from_size_align_unchecked(self.size.max(1), BACKING_ALIGNMENT) };
+        // SAFETY: `ptr` was allocated with `layout` and is deallocated once.
+        unsafe { dealloc(self.ptr.as_ptr(), layout) };
     }
 }
 

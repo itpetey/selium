@@ -5,9 +5,9 @@
 //! boundary: each handler validates the tenant scope, asks the keyring to sign,
 //! and returns certificates or an empty acknowledgement.
 
+use super::HostOperationState;
 use selium_abi::{AbiError, AbiErrorCode, Capability, HostcallOutput, ProcessId};
 
-use super::HostOperationState;
 use crate::Runtime;
 
 impl Runtime {

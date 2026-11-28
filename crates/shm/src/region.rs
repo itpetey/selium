@@ -15,39 +15,6 @@ use crate::layout::{
     update_writer_slot,
 };
 
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RegionFailure {
-    DecrementWriter,
-    ReleaseWriterSlot,
-    Generation,
-    Notify,
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static REGION_FAILURE: std::cell::Cell<Option<RegionFailure>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-fn inject_region_failure(stage: RegionFailure) -> Result<()> {
-    let failed = REGION_FAILURE.with(|failure| {
-        if failure.get() == Some(stage) {
-            failure.set(None);
-            true
-        } else {
-            false
-        }
-    });
-    if failed {
-        Err(Error::Guest(format!(
-            "injected region failure at {stage:?}"
-        )))
-    } else {
-        Ok(())
-    }
-}
-
 // Re-export all layout constants for backward compatibility.
 pub use crate::layout::{
     BACKPRESSURE_OFFSET, DATA_OFFSET, GENERATION_COUNTER_OFFSET, MAX_READER_SLOTS,
@@ -56,6 +23,15 @@ pub use crate::layout::{
     WRITER_SLOT_COUNTER_OFFSET, WRITER_SLOTS_OFFSET, encode_reader_position,
     encode_writer_position, reserve_tail_next,
 };
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegionFailure {
+    DecrementWriter,
+    ReleaseWriterSlot,
+    Generation,
+    Notify,
+}
 
 /// A shared memory region allocated for ring buffer I/O.
 ///
@@ -87,16 +63,6 @@ pub struct ChannelRegion {
 struct ChannelPrivateState {
     tail_cache: AtomicU64,
     next_mutation_id: AtomicU64,
-}
-
-impl selium_wire::TableWriterArbiter for ChannelRegion {
-    fn claim_table_writer(&self, claim: u64) -> Result<bool> {
-        layout::claim_table_writer(self.backend(), claim)
-    }
-
-    fn release_table_writer(&self, claim: u64) -> Result<()> {
-        layout::release_table_writer(self.backend(), claim)
-    }
 }
 
 impl ChannelRegion {
@@ -556,6 +522,16 @@ impl ChannelRegion {
     }
 }
 
+impl selium_wire::TableWriterArbiter for ChannelRegion {
+    fn claim_table_writer(&self, claim: u64) -> Result<bool> {
+        layout::claim_table_writer(self.backend(), claim)
+    }
+
+    fn release_table_writer(&self, claim: u64) -> Result<()> {
+        layout::release_table_writer(self.backend(), claim)
+    }
+}
+
 impl Default for ChannelPrivateState {
     fn default() -> Self {
         Self {
@@ -563,6 +539,11 @@ impl Default for ChannelPrivateState {
             next_mutation_id: AtomicU64::new(0),
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REGION_FAILURE: std::cell::Cell<Option<RegionFailure>> = const { std::cell::Cell::new(None) };
 }
 
 fn aligned_region_size(capacity: u64) -> Result<u64> {
@@ -573,6 +554,25 @@ fn aligned_region_size(capacity: u64) -> Result<u64> {
         .checked_next_power_of_two()
         .ok_or(Error::CapacityExceeded)?
         .max(MIN_REGION_BYTES))
+}
+
+#[cfg(test)]
+fn inject_region_failure(stage: RegionFailure) -> Result<()> {
+    let failed = REGION_FAILURE.with(|failure| {
+        if failure.get() == Some(stage) {
+            failure.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if failed {
+        Err(Error::Guest(format!(
+            "injected region failure at {stage:?}"
+        )))
+    } else {
+        Ok(())
+    }
 }
 
 /// Computes the number of WASM pages needed to hold `bytes`.

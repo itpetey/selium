@@ -1,15 +1,16 @@
 //! rkyv encoding, framing, and hostcall status packing.
 
-use crate::{
-    AbiError, AbiErrorCode, HOSTCALL_MAGIC, HOSTCALL_PREAMBLE_SIZE, HostcallEnvelope,
-    HostcallPreambleError, RkyvError, SELIUM_ABI_VERSION,
-};
 use rkyv::{
     Archive, Deserialize, Serialize,
     api::high::{HighDeserializer, HighSerializer, HighValidator},
     rancor::Error as RancorError,
     ser::allocator::ArenaHandle,
     util::AlignedVec,
+};
+
+use crate::{
+    AbiError, AbiErrorCode, HOSTCALL_MAGIC, HOSTCALL_PREAMBLE_SIZE, HostcallEnvelope,
+    HostcallPreambleError, RkyvError, SELIUM_ABI_VERSION,
 };
 
 /// Marker trait for values that can be encoded with Selium's rkyv codec.
@@ -21,50 +22,6 @@ pub trait RkyvEncode:
 impl<T> RkyvEncode for T where
     T: Archive + for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>>
 {
-}
-
-/// Encodes a hostcall request with the fixed ABI magic/version preamble.
-///
-/// The preamble precedes the rkyv envelope so the host can validate
-/// compatibility before attempting to interpret enum variant layouts.
-pub fn encode_hostcall_request(envelope: &HostcallEnvelope) -> Result<Vec<u8>, RkyvError> {
-    let payload = encode_rkyv(envelope)?;
-    let mut encoded = Vec::with_capacity(HOSTCALL_PREAMBLE_SIZE + payload.len());
-    encoded.extend_from_slice(&HOSTCALL_MAGIC.to_le_bytes());
-    encoded.extend_from_slice(&SELIUM_ABI_VERSION.to_le_bytes());
-    encoded.extend_from_slice(&payload);
-    Ok(encoded)
-}
-
-/// Validates a hostcall request preamble, returning the rkyv payload.
-///
-/// Missing preambles, wrong magic, and mismatched ABI versions are rejected
-/// before any rkyv decoding; a version mismatch reports both versions.
-pub fn hostcall_request_payload(bytes: &[u8]) -> Result<&[u8], HostcallPreambleError> {
-    let magic_bytes = bytes
-        .get(..4)
-        .ok_or(HostcallPreambleError::Missing)?
-        .try_into()
-        .map_err(|_error| HostcallPreambleError::Missing)?;
-    let magic = u32::from_le_bytes(magic_bytes);
-    if magic != HOSTCALL_MAGIC {
-        return Err(HostcallPreambleError::BadMagic { found: magic });
-    }
-    let version_bytes = bytes
-        .get(4..HOSTCALL_PREAMBLE_SIZE)
-        .ok_or(HostcallPreambleError::Missing)?
-        .try_into()
-        .map_err(|_error| HostcallPreambleError::Missing)?;
-    let guest = u32::from_le_bytes(version_bytes);
-    if guest != SELIUM_ABI_VERSION {
-        return Err(HostcallPreambleError::VersionMismatch {
-            host: SELIUM_ABI_VERSION,
-            guest,
-        });
-    }
-    bytes
-        .get(HOSTCALL_PREAMBLE_SIZE..)
-        .ok_or(HostcallPreambleError::Missing)
 }
 
 /// Decodes an rkyv value from bytes after validation.
@@ -106,6 +63,19 @@ pub fn deframe_bytes(payload: &[u8]) -> Result<&[u8], AbiError> {
     Ok(frame)
 }
 
+/// Encodes a hostcall request with the fixed ABI magic/version preamble.
+///
+/// The preamble precedes the rkyv envelope so the host can validate
+/// compatibility before attempting to interpret enum variant layouts.
+pub fn encode_hostcall_request(envelope: &HostcallEnvelope) -> Result<Vec<u8>, RkyvError> {
+    let payload = encode_rkyv(envelope)?;
+    let mut encoded = Vec::with_capacity(HOSTCALL_PREAMBLE_SIZE + payload.len());
+    encoded.extend_from_slice(&HOSTCALL_MAGIC.to_le_bytes());
+    encoded.extend_from_slice(&SELIUM_ABI_VERSION.to_le_bytes());
+    encoded.extend_from_slice(&payload);
+    Ok(encoded)
+}
+
 /// Encodes a value to rkyv bytes.
 pub fn encode_rkyv<T>(value: &T) -> Result<Vec<u8>, RkyvError>
 where
@@ -128,6 +98,37 @@ pub fn frame_bytes(payload: &[u8]) -> Result<Vec<u8>, AbiError> {
     framed.extend_from_slice(&len.to_le_bytes());
     framed.extend_from_slice(payload);
     Ok(framed)
+}
+
+/// Validates a hostcall request preamble, returning the rkyv payload.
+///
+/// Missing preambles, wrong magic, and mismatched ABI versions are rejected
+/// before any rkyv decoding; a version mismatch reports both versions.
+pub fn hostcall_request_payload(bytes: &[u8]) -> Result<&[u8], HostcallPreambleError> {
+    let magic_bytes = bytes
+        .get(..4)
+        .ok_or(HostcallPreambleError::Missing)?
+        .try_into()
+        .map_err(|_error| HostcallPreambleError::Missing)?;
+    let magic = u32::from_le_bytes(magic_bytes);
+    if magic != HOSTCALL_MAGIC {
+        return Err(HostcallPreambleError::BadMagic { found: magic });
+    }
+    let version_bytes = bytes
+        .get(4..HOSTCALL_PREAMBLE_SIZE)
+        .ok_or(HostcallPreambleError::Missing)?
+        .try_into()
+        .map_err(|_error| HostcallPreambleError::Missing)?;
+    let guest = u32::from_le_bytes(version_bytes);
+    if guest != SELIUM_ABI_VERSION {
+        return Err(HostcallPreambleError::VersionMismatch {
+            host: SELIUM_ABI_VERSION,
+            guest,
+        });
+    }
+    bytes
+        .get(HOSTCALL_PREAMBLE_SIZE..)
+        .ok_or(HostcallPreambleError::Missing)
 }
 
 /// Packs a hostcall status and value into one `u64` ABI return value.

@@ -21,6 +21,19 @@ use crate::{
     pubsub::{Publisher, Subscriber},
 };
 
+static NEXT_TABLE_CLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Shared single-writer arbitration supplied by a channel transport.
+///
+/// This is deliberately a claim, not consensus: exactly one attachment holds
+/// the channel's writer registration until its table is dropped.
+pub trait TableWriterArbiter: Send + Sync {
+    /// Attempts to acquire the writer registration.
+    fn claim_table_writer(&self, claim: u64) -> Result<bool>;
+    /// Releases a previously acquired writer registration.
+    fn release_table_writer(&self, claim: u64) -> Result<()>;
+}
+
 /// A table mutation published over a pub/sub topic.
 #[derive(Debug, Clone, PartialEq)]
 #[schema(
@@ -56,6 +69,17 @@ enum ApplyOutcome {
     Conflict { actual: Option<u64> },
 }
 
+/// Exclusive write authority bound to one live table's shared channel.
+///
+/// [`claim`](Self::claim) records the caller's diagnostic topic label. The
+/// enforceable claim is acquired by [`LiveTable::new`] from the publisher's
+/// transport, so aliases and cross-guest attachments contend on channel state,
+/// never on this process-local string. The claim is released on drop.
+pub struct TableWriterAuthority {
+    topic: String,
+    arbiter: Option<(std::sync::Arc<dyn TableWriterArbiter>, u64)>,
+}
+
 /// A live table projected from a pub/sub topic stream.
 ///
 /// Writes are published as `LiveTableMessage`s to the underlying topic.
@@ -72,39 +96,17 @@ pub struct LiveTable<K, V, M> {
     _authority: TableWriterAuthority,
 }
 
-/// Shared single-writer arbitration supplied by a channel transport.
+/// A read-only, materialised view of a live table projected from its pub/sub
+/// subscriber.
 ///
-/// This is deliberately a claim, not consensus: exactly one attachment holds
-/// the channel's writer registration until its table is dropped.
-pub trait TableWriterArbiter: Send + Sync {
-    /// Attempts to acquire the writer registration.
-    fn claim_table_writer(&self, claim: u64) -> Result<bool>;
-    /// Releases a previously acquired writer registration.
-    fn release_table_writer(&self, claim: u64) -> Result<()>;
+/// Consumers that never write (e.g. the connector's anchor table or the
+/// bridge's grant table, both published by the identity guest) attach only a
+/// subscriber and project the stream into a local map. Write-side operations
+/// are not available; the single writer is the publishing guest.
+pub struct LiveTableView<K, V, M> {
+    subscriber: RwLock<Subscriber<LiveTableMessage<K, V>, M>>,
+    local: RwLock<HashMap<K, LiveTableRecord<V>>>,
 }
-
-/// Exclusive write authority bound to one live table's shared channel.
-///
-/// [`claim`](Self::claim) records the caller's diagnostic topic label. The
-/// enforceable claim is acquired by [`LiveTable::new`] from the publisher's
-/// transport, so aliases and cross-guest attachments contend on channel state,
-/// never on this process-local string. The claim is released on drop.
-pub struct TableWriterAuthority {
-    topic: String,
-    arbiter: Option<(std::sync::Arc<dyn TableWriterArbiter>, u64)>,
-}
-
-impl std::fmt::Debug for TableWriterAuthority {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("TableWriterAuthority")
-            .field("topic", &self.topic)
-            .field("bound", &self.arbiter.is_some())
-            .finish()
-    }
-}
-
-static NEXT_TABLE_CLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl TableWriterAuthority {
     /// Creates an unbound authority request for `topic`.
@@ -132,24 +134,22 @@ impl TableWriterAuthority {
     }
 }
 
+impl std::fmt::Debug for TableWriterAuthority {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TableWriterAuthority")
+            .field("topic", &self.topic)
+            .field("bound", &self.arbiter.is_some())
+            .finish()
+    }
+}
+
 impl Drop for TableWriterAuthority {
     fn drop(&mut self) {
         if let Some((arbiter, claim)) = self.arbiter.take() {
             drop(arbiter.release_table_writer(claim));
         }
     }
-}
-
-/// A read-only, materialised view of a live table projected from its pub/sub
-/// subscriber.
-///
-/// Consumers that never write (e.g. the connector's anchor table or the
-/// bridge's grant table, both published by the identity guest) attach only a
-/// subscriber and project the stream into a local map. Write-side operations
-/// are not available; the single writer is the publishing guest.
-pub struct LiveTableView<K, V, M> {
-    subscriber: RwLock<Subscriber<LiveTableMessage<K, V>, M>>,
-    local: RwLock<HashMap<K, LiveTableRecord<V>>>,
 }
 
 impl<K, V, M> LiveTable<K, V, M>

@@ -198,63 +198,6 @@ impl HttpCodec {
     }
 }
 
-/// Parses every `Transfer-Encoding` field as an HTTP token list. This edge
-/// implements only a single, final `chunked` coding; substring matches,
-/// repeated chunked codings, non-final chunked, and unsupported chains are all
-/// malformed framing rather than requests with an assumed body length.
-fn parse_transfer_encoding(headers: &[(String, String)]) -> Result<bool, CodecError> {
-    let mut codings = Vec::new();
-    for (_, value) in headers
-        .iter()
-        .filter(|(name, _)| name == "transfer-encoding")
-    {
-        for coding in value.split(',') {
-            let coding = coding.trim();
-            if coding.is_empty() || !coding.bytes().all(is_http_token_byte) {
-                return Err(CodecError::MalformedRequest);
-            }
-            codings.push(coding.to_ascii_lowercase());
-        }
-    }
-
-    match codings.as_slice() {
-        [] => Ok(false),
-        [coding] if coding == "chunked" => Ok(true),
-        _ => Err(CodecError::MalformedRequest),
-    }
-}
-
-fn is_http_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-/// Parses a `Content-Length` value strictly: digits only, no sign, no
-/// whitespace, and representable in `usize`.
-fn parse_content_length(raw: &str) -> Result<usize, CodecError> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(CodecError::MalformedRequest);
-    }
-    raw.parse::<usize>()
-        .map_err(|_error| CodecError::MalformedRequest)
-}
-
 impl Default for HttpCodec {
     fn default() -> Self {
         Self::new()
@@ -371,6 +314,63 @@ fn decode_chunked_body(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>, ()> {
         }
         body.extend_from_slice(&data[offset..chunk_end]);
         offset = terminator_end;
+    }
+}
+
+fn is_http_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Parses a `Content-Length` value strictly: digits only, no sign, no
+/// whitespace, and representable in `usize`.
+fn parse_content_length(raw: &str) -> Result<usize, CodecError> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(CodecError::MalformedRequest);
+    }
+    raw.parse::<usize>()
+        .map_err(|_error| CodecError::MalformedRequest)
+}
+
+/// Parses every `Transfer-Encoding` field as an HTTP token list. This edge
+/// implements only a single, final `chunked` coding; substring matches,
+/// repeated chunked codings, non-final chunked, and unsupported chains are all
+/// malformed framing rather than requests with an assumed body length.
+fn parse_transfer_encoding(headers: &[(String, String)]) -> Result<bool, CodecError> {
+    let mut codings = Vec::new();
+    for (_, value) in headers
+        .iter()
+        .filter(|(name, _)| name == "transfer-encoding")
+    {
+        for coding in value.split(',') {
+            let coding = coding.trim();
+            if coding.is_empty() || !coding.bytes().all(is_http_token_byte) {
+                return Err(CodecError::MalformedRequest);
+            }
+            codings.push(coding.to_ascii_lowercase());
+        }
+    }
+
+    match codings.as_slice() {
+        [] => Ok(false),
+        [coding] if coding == "chunked" => Ok(true),
+        _ => Err(CodecError::MalformedRequest),
     }
 }
 

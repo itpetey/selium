@@ -5,9 +5,9 @@
 
 use std::io::Read;
 
+use super::HostOperationState;
 use selium_abi::{AbiError, AbiErrorCode, HostcallOutput};
 
-use super::HostOperationState;
 use crate::Runtime;
 
 impl Runtime {

@@ -108,6 +108,41 @@ pub struct Acceptance {
     observed_generation: u64,
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EstablishFailure {
+    Attach,
+    RequestTransport,
+    ReplyTransport,
+    Publish,
+    ClientRequest,
+    ClientReply,
+    Snapshot,
+}
+
+/// Closes an announced session unless acceptance reaches establishment.
+///
+/// This deliberately lives on the server side of `accept`: every transport or
+/// generation failure after the handoff must wake the connecting peer rather
+/// than leave it parked forever. The client retains region ownership; closing
+/// here marks departure and does not free the peer's region.
+struct PendingAccept {
+    shared_id: u64,
+    armed: bool,
+}
+
+/// Creates a new shared-memory RPC client.
+///
+/// Owns a freshly allocated session region until ownership transfers.
+///
+/// Every early return and cancellation drops this guard, reclaiming the region
+/// exactly once. Once the rendezvous has been attempted the peer may attach,
+/// so the guard also marks the session peer-closed before freeing it.
+struct PendingSession {
+    shared_id: Option<u64>,
+    announced: bool,
+}
+
 impl<Req, Rep> OwnedRpcClient<Req, Rep> {
     /// Returns the parent shared id of the owned session region.
     pub fn shared_id(&self) -> u64 {
@@ -225,54 +260,6 @@ impl Acceptance {
     }
 }
 
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EstablishFailure {
-    Attach,
-    RequestTransport,
-    ReplyTransport,
-    Publish,
-    ClientRequest,
-    ClientReply,
-    Snapshot,
-}
-
-#[cfg(test)]
-thread_local! {
-    static ESTABLISH_FAILURE: std::cell::Cell<Option<EstablishFailure>> = const { std::cell::Cell::new(None) };
-    static LAST_ALLOCATED_SESSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-fn inject_establish_failure(stage: EstablishFailure) -> std::result::Result<(), RpcError> {
-    let failed = ESTABLISH_FAILURE.with(|failure| {
-        if failure.get() == Some(stage) {
-            failure.set(None);
-            true
-        } else {
-            false
-        }
-    });
-    if failed {
-        Err(RpcError::Serialisation(format!(
-            "injected establishment failure at {stage:?}"
-        )))
-    } else {
-        Ok(())
-    }
-}
-
-/// Closes an announced session unless acceptance reaches establishment.
-///
-/// This deliberately lives on the server side of `accept`: every transport or
-/// generation failure after the handoff must wake the connecting peer rather
-/// than leave it parked forever. The client retains region ownership; closing
-/// here marks departure and does not free the peer's region.
-struct PendingAccept {
-    shared_id: u64,
-    armed: bool,
-}
-
 impl PendingAccept {
     fn new(shared_id: u64) -> Self {
         Self {
@@ -292,6 +279,46 @@ impl Drop for PendingAccept {
             drop(close_session(self.shared_id));
         }
     }
+}
+
+impl PendingSession {
+    fn new(shared_id: u64) -> Self {
+        Self {
+            shared_id: Some(shared_id),
+            announced: false,
+        }
+    }
+
+    fn announce(&mut self) {
+        self.announced = true;
+    }
+
+    fn transfer(mut self) -> u64 {
+        self.shared_id
+            .take()
+            .expect("a transferred session has not been freed")
+    }
+}
+
+impl Drop for PendingSession {
+    fn drop(&mut self) {
+        let Some(shared_id) = self.shared_id.take() else {
+            return;
+        };
+        if self.announced && close_session(shared_id).is_err() {
+            // The peer may not have attached yet; freeing still prevents it
+            // from parking on a live-but-unserviced region.
+        }
+        if crate::free_region(shared_id).is_err() {
+            // Already reclaimed; the guard attempts reclamation exactly once.
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ESTABLISH_FAILURE: std::cell::Cell<Option<EstablishFailure>> = const { std::cell::Cell::new(None) };
+    static LAST_ALLOCATED_SESSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Accepts an incoming shared-memory RPC session.
@@ -402,52 +429,6 @@ pub fn close_session(shared_id: u64) -> std::result::Result<ClosedSession, RpcEr
         region_id: request_channel.region_id(),
         generation,
     })
-}
-
-/// Creates a new shared-memory RPC client.
-///
-/// Owns a freshly allocated session region until ownership transfers.
-///
-/// Every early return and cancellation drops this guard, reclaiming the region
-/// exactly once. Once the rendezvous has been attempted the peer may attach,
-/// so the guard also marks the session peer-closed before freeing it.
-struct PendingSession {
-    shared_id: Option<u64>,
-    announced: bool,
-}
-
-impl PendingSession {
-    fn new(shared_id: u64) -> Self {
-        Self {
-            shared_id: Some(shared_id),
-            announced: false,
-        }
-    }
-
-    fn announce(&mut self) {
-        self.announced = true;
-    }
-
-    fn transfer(mut self) -> u64 {
-        self.shared_id
-            .take()
-            .expect("a transferred session has not been freed")
-    }
-}
-
-impl Drop for PendingSession {
-    fn drop(&mut self) {
-        let Some(shared_id) = self.shared_id.take() else {
-            return;
-        };
-        if self.announced && close_session(shared_id).is_err() {
-            // The peer may not have attached yet; freeing still prevents it
-            // from parking on a live-but-unserviced region.
-        }
-        if crate::free_region(shared_id).is_err() {
-            // Already reclaimed; the guard attempts reclamation exactly once.
-        }
-    }
 }
 
 /// Allocates a multi-memory region with a request ring and a reply ring,
@@ -622,6 +603,25 @@ fn create_rpc_region(req_capacity: u64, rep_capacity: u64) -> Result<(Channel, C
     #[cfg(test)]
     LAST_ALLOCATED_SESSION.with(|last| last.set(shared_id));
     Ok((request_channel, reply_channel, shared_id))
+}
+
+#[cfg(test)]
+fn inject_establish_failure(stage: EstablishFailure) -> std::result::Result<(), RpcError> {
+    let failed = ESTABLISH_FAILURE.with(|failure| {
+        if failure.get() == Some(stage) {
+            failure.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if failed {
+        Err(RpcError::Serialisation(format!(
+            "injected establishment failure at {stage:?}"
+        )))
+    } else {
+        Ok(())
+    }
 }
 
 /// Maps a transport error to an [`RpcError`].

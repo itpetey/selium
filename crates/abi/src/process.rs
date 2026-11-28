@@ -1,7 +1,8 @@
 //! Process, activity, log, and metering descriptors.
 
-use crate::ProcessId;
 use rkyv::{Archive, Deserialize, Serialize};
+
+use crate::ProcessId;
 
 /// Metadata describing a guest entrypoint export.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]

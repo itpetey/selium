@@ -13,64 +13,6 @@ use selium_abi::{
 
 use crate::Runtime;
 
-/// Whether one `DelegateGrants` grant admits delegation in `tenant`.
-///
-/// Every tenant-scoping selector in the grant intersects: `Namespace::Root` is
-/// the wildcard and a `Tenant`/`Namespace::Tenant` narrows it. A grant carrying
-/// both `Root` and `Tenant("acme")` admits only `acme`.
-fn grant_delegates_tenant(grant: &CapabilityGrant, tenant: &str) -> bool {
-    if grant.capability != Capability::DelegateGrants {
-        return false;
-    }
-    let mut scoped = false;
-    for selector in &grant.selectors {
-        match selector {
-            ResourceSelector::Tenant(name)
-            | ResourceSelector::Namespace(Namespace::Tenant(name)) => {
-                scoped = true;
-                if name != tenant {
-                    return false;
-                }
-            }
-            ResourceSelector::Namespace(Namespace::Root) => scoped = true,
-            _ => {}
-        }
-    }
-    scoped
-}
-
-/// Whether any single grant (never a synthesis of several grants) admits
-/// delegation in `tenant`.
-fn grants_delegate_tenant(grants: &[CapabilityGrant], tenant: &str) -> bool {
-    grants
-        .iter()
-        .any(|grant| grant_delegates_tenant(grant, tenant))
-}
-
-/// Whether a child grant is wholly within the parent's delegation authority.
-fn child_grant_within_delegation(
-    parent_grants: &[CapabilityGrant],
-    child: &CapabilityGrant,
-) -> bool {
-    let mut child_tenants = child
-        .selectors
-        .iter()
-        .filter_map(|selector| match selector {
-            ResourceSelector::Tenant(name)
-            | ResourceSelector::Namespace(Namespace::Tenant(name)) => Some(name.as_str()),
-            _ => None,
-        });
-    let Some(first) = child_tenants.next() else {
-        return false;
-    };
-    if child_tenants.any(|tenant| tenant != first) {
-        return false;
-    }
-    parent_grants
-        .iter()
-        .any(|parent| grant_delegates_tenant(parent, first))
-}
-
 impl Runtime {
     /// Authorises a principal-provenance allocation for the supplied
     /// serving tenant and returns the principal tenant the resource is
@@ -277,6 +219,64 @@ impl Runtime {
             format!("spawn tenant {requested:?} requires an in-scope DelegateGrants grant"),
         ))
     }
+}
+
+/// Whether a child grant is wholly within the parent's delegation authority.
+fn child_grant_within_delegation(
+    parent_grants: &[CapabilityGrant],
+    child: &CapabilityGrant,
+) -> bool {
+    let mut child_tenants = child
+        .selectors
+        .iter()
+        .filter_map(|selector| match selector {
+            ResourceSelector::Tenant(name)
+            | ResourceSelector::Namespace(Namespace::Tenant(name)) => Some(name.as_str()),
+            _ => None,
+        });
+    let Some(first) = child_tenants.next() else {
+        return false;
+    };
+    if child_tenants.any(|tenant| tenant != first) {
+        return false;
+    }
+    parent_grants
+        .iter()
+        .any(|parent| grant_delegates_tenant(parent, first))
+}
+
+/// Whether one `DelegateGrants` grant admits delegation in `tenant`.
+///
+/// Every tenant-scoping selector in the grant intersects: `Namespace::Root` is
+/// the wildcard and a `Tenant`/`Namespace::Tenant` narrows it. A grant carrying
+/// both `Root` and `Tenant("acme")` admits only `acme`.
+fn grant_delegates_tenant(grant: &CapabilityGrant, tenant: &str) -> bool {
+    if grant.capability != Capability::DelegateGrants {
+        return false;
+    }
+    let mut scoped = false;
+    for selector in &grant.selectors {
+        match selector {
+            ResourceSelector::Tenant(name)
+            | ResourceSelector::Namespace(Namespace::Tenant(name)) => {
+                scoped = true;
+                if name != tenant {
+                    return false;
+                }
+            }
+            ResourceSelector::Namespace(Namespace::Root) => scoped = true,
+            _ => {}
+        }
+    }
+    scoped
+}
+
+/// Whether any single grant (never a synthesis of several grants) admits
+/// delegation in `tenant`.
+fn grants_delegate_tenant(grants: &[CapabilityGrant], tenant: &str) -> bool {
+    grants
+        .iter()
+        .any(|grant| grant_delegates_tenant(grant, tenant))
 }
 
 /// Returns whether a parent `Namespace` selector covers (is at least as broad

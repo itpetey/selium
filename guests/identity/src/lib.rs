@@ -47,14 +47,16 @@ use sha2::{Digest, Sha256};
 pub const ANCHOR_KEY_PREFIX: &str = "client-ca-";
 /// Serving route path for the anchor live table (`sel:///identity-anchors`).
 pub const ANCHOR_TABLE_PATH: &str = "identity-anchors";
-
 /// Single-writer authority topic for the anchor live table.
 const ANCHOR_TABLE_TOPIC: &str = "identity.anchors";
 /// Durable log name for the advisory domain registry.
 pub const DOMAIN_LOG: &str = "selium.identity.domains";
+/// How often durably recorded domain mappings are republished to discovery.
+/// A restarted discovery converges within one interval without operator
+/// intervention.
+const DOMAIN_REPUBLISH_INTERVAL_S: u64 = 5;
 /// Serving route path for the grant live table (`sel:///identity-grants`).
 pub const GRANT_TABLE_PATH: &str = "identity-grants";
-
 /// Single-writer authority topic for the grant live table.
 const GRANT_TABLE_TOPIC: &str = "identity.grants";
 /// Serving route path for the request surface (`sel:///identity`).
@@ -63,10 +65,6 @@ pub const IDENTITY_PATH: &str = "identity";
 pub const PRINCIPAL_LOG: &str = "selium.identity.principals";
 /// Ring capacity for each live table.
 const TABLE_CAPACITY: u64 = 64 * 1024;
-/// How often durably recorded domain mappings are republished to discovery.
-/// A restarted discovery converges within one interval without operator
-/// intervention.
-const DOMAIN_REPUBLISH_INTERVAL_S: u64 = 5;
 /// Durable log name for the tenant registry.
 pub const TENANT_LOG: &str = "selium.identity.tenants";
 
@@ -392,6 +390,24 @@ pub fn identity_grants() -> Vec<CapabilityGrant> {
     ]
 }
 
+/// Appends a record and completes its sync barrier.
+///
+/// Identity mutations acknowledge only after this returns `Ok`: an append that
+/// is not yet on stable storage is not a committed mutation, so neither the
+/// projection nor the caller may treat it as one.
+async fn append_durably(log: &DurableLog, label: &str, payload: Vec<u8>) -> Result<(), String> {
+    let timestamp_ms = selium_guest::time::now()
+        .map(|nanos| nanos / 1_000_000)
+        .map_err(|error| format!("{label} clock failed: {error}"))?;
+    log.append(timestamp_ms, Vec::new(), payload)
+        .await
+        .map(|_sequence| ())
+        .map_err(|error| format!("{label} append failed: {error}"))?;
+    log.sync()
+        .await
+        .map_err(|error| format!("{label} sync failed: {error}"))
+}
+
 /// Builds one live table over its own `LiveTable` ring, returning the ring id
 /// and the table.
 fn create_live_table<K, V>(
@@ -459,15 +475,6 @@ async fn handle_connection(
             }
         }
     }
-}
-
-/// Runs one mutation in the guest-wide commit lane.
-async fn serialised_mutation<R>(
-    lane: &tokio::sync::Mutex<()>,
-    mutation: impl std::future::Future<Output = R>,
-) -> R {
-    let _guard = lane.lock().await;
-    mutation.await
 }
 
 /// Handles one decoded request in the commit lane, enforcing the caller's tier.
@@ -817,70 +824,6 @@ async fn identity_main(mut ctx: Context) -> anyhow::Result<()> {
     }
 }
 
-/// Re-publishes every durably recorded domain mapping over an established
-/// discovery session. Any error causes the caller to drop that session and
-/// resolve the current listener before the next pass.
-async fn republish_domains(state: &IdentityState, ctx: &mut Context) -> Result<(), String> {
-    let entries: Vec<(String, String)> = {
-        let domains = state
-            .domains
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        domains
-            .entries()
-            .map(|(domain, tenant)| (domain.clone(), tenant.clone()))
-            .collect()
-    };
-    for (domain, tenant) in entries {
-        publish_domain(ctx, &domain, &tenant)
-            .await
-            .map_err(|error| format!("{domain}: {error}"))?;
-        info!("identity: re-published domain {domain}={tenant}");
-    }
-    Ok(())
-}
-
-/// Retries host CA deletion for every currently revoked tenant.
-fn reconcile_tenant_revocations(state: &IdentityState) -> Result<(), String> {
-    let revoked: Vec<String> = {
-        let tenants = state
-            .tenants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tenants.revoked().cloned().collect()
-    };
-    reconcile_revocations_with(&revoked, revoke_ca_if_present)
-}
-
-fn reconcile_revocations_with(
-    revoked: &[String],
-    mut revoke: impl FnMut(&str) -> Result<(), String>,
-) -> Result<(), String> {
-    let mut first_error = None;
-    for tenant in revoked {
-        if let Err(error) = revoke(tenant)
-            && first_error.is_none()
-        {
-            first_error = Some(format!("tenant {tenant}: {error}"));
-        }
-    }
-    first_error.map_or(Ok(()), Err)
-}
-
-/// Host deletion is idempotent for identity reconciliation: an earlier request
-/// may have deleted the key and crashed before its acknowledgement arrived.
-fn revoke_ca_if_present(tenant: &str) -> Result<(), String> {
-    match selium_guest::revoke_ca(tenant) {
-        Ok(()) => Ok(()),
-        Err(selium_guest::GuestError::Hostcall { message, .. })
-            if message.contains("tenant CA not found") =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(format!("tenant CA key deletion failed: {error}")),
-    }
-}
-
 /// Issues a short-TTL leaf certificate from a client SPKI, recording the
 /// principal's fingerprint in the registry.
 async fn issue_user_cert(
@@ -905,24 +848,6 @@ async fn issue_user_cert(
         .await
         .map_err(|error| format!("principal record failed: {error}"))?;
     Ok(certificate_der)
-}
-
-/// Appends a record and completes its sync barrier.
-///
-/// Identity mutations acknowledge only after this returns `Ok`: an append that
-/// is not yet on stable storage is not a committed mutation, so neither the
-/// projection nor the caller may treat it as one.
-async fn append_durably(log: &DurableLog, label: &str, payload: Vec<u8>) -> Result<(), String> {
-    let timestamp_ms = selium_guest::time::now()
-        .map(|nanos| nanos / 1_000_000)
-        .map_err(|error| format!("{label} clock failed: {error}"))?;
-    log.append(timestamp_ms, Vec::new(), payload)
-        .await
-        .map(|_sequence| ())
-        .map_err(|error| format!("{label} append failed: {error}"))?;
-    log.sync()
-        .await
-        .map_err(|error| format!("{label} sync failed: {error}"))
 }
 
 /// Mints (or rotates) a tenant CA, recording it in the registry and publishing
@@ -997,27 +922,6 @@ async fn mint_tenant_ca(tenant: &str, state: &IdentityState) -> Result<(), Strin
     Ok(())
 }
 
-fn rollback_ca(tenant: &str, ca_cert_der: &[u8]) -> Result<(), String> {
-    selium_guest::rollback_tenant_ca(tenant, ca_cert_der)
-        .map_err(|error| format!("tenant CA restoration failed: {error}"))
-}
-
-fn rollback_uncommitted_ca(
-    tenant: &str,
-    ca_cert_der: &[u8],
-    commit_error: String,
-    rollback: impl FnOnce(&str, &[u8]) -> Result<(), String>,
-) -> String {
-    match rollback(tenant, ca_cert_der) {
-        Ok(()) => format!(
-            "{commit_error}; the uncommitted tenant CA was rolled back and its predecessor restored"
-        ),
-        Err(rollback_error) => format!(
-            "{commit_error}; rollback of the uncommitted tenant CA also failed: {rollback_error}"
-        ),
-    }
-}
-
 /// Publishes one advisory domain mapping to discovery.
 async fn publish_domain(ctx: &mut Context, domain: &str, tenant: &str) -> Result<(), String> {
     match ctx
@@ -1046,6 +950,33 @@ fn publish_grants(
     } else {
         table.set(fingerprint.to_vec(), grants.to_vec())
     }
+}
+
+fn reconcile_revocations_with(
+    revoked: &[String],
+    mut revoke: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut first_error = None;
+    for tenant in revoked {
+        if let Err(error) = revoke(tenant)
+            && first_error.is_none()
+        {
+            first_error = Some(format!("tenant {tenant}: {error}"));
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Retries host CA deletion for every currently revoked tenant.
+fn reconcile_tenant_revocations(state: &IdentityState) -> Result<(), String> {
+    let revoked: Vec<String> = {
+        let tenants = state
+            .tenants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tenants.revoked().cloned().collect()
+    };
+    reconcile_revocations_with(&revoked, revoke_ca_if_present)
 }
 
 /// Appends a principal record and, only on success, applies it to the
@@ -1100,6 +1031,43 @@ async fn remove_principal(
     })
 }
 
+/// Re-publishes every durably recorded domain mapping over an established
+/// discovery session. Any error causes the caller to drop that session and
+/// resolve the current listener before the next pass.
+async fn republish_domains(state: &IdentityState, ctx: &mut Context) -> Result<(), String> {
+    let entries: Vec<(String, String)> = {
+        let domains = state
+            .domains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        domains
+            .entries()
+            .map(|(domain, tenant)| (domain.clone(), tenant.clone()))
+            .collect()
+    };
+    for (domain, tenant) in entries {
+        publish_domain(ctx, &domain, &tenant)
+            .await
+            .map_err(|error| format!("{domain}: {error}"))?;
+        info!("identity: re-published domain {domain}={tenant}");
+    }
+    Ok(())
+}
+
+/// Host deletion is idempotent for identity reconciliation: an earlier request
+/// may have deleted the key and crashed before its acknowledgement arrived.
+fn revoke_ca_if_present(tenant: &str) -> Result<(), String> {
+    match selium_guest::revoke_ca(tenant) {
+        Ok(()) => Ok(()),
+        Err(selium_guest::GuestError::Hostcall { message, .. })
+            if message.contains("tenant CA not found") =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(format!("tenant CA key deletion failed: {error}")),
+    }
+}
+
 /// Revokes a tenant CA: records the revocation durably, deletes its key from
 /// the host keyring, and removes the anchor.
 ///
@@ -1144,9 +1112,39 @@ async fn revoke_tenant(tenant: &str, state: &IdentityState) -> Result<(), String
     }
 }
 
+fn rollback_ca(tenant: &str, ca_cert_der: &[u8]) -> Result<(), String> {
+    selium_guest::rollback_tenant_ca(tenant, ca_cert_der)
+        .map_err(|error| format!("tenant CA restoration failed: {error}"))
+}
+
+fn rollback_uncommitted_ca(
+    tenant: &str,
+    ca_cert_der: &[u8],
+    commit_error: String,
+    rollback: impl FnOnce(&str, &[u8]) -> Result<(), String>,
+) -> String {
+    match rollback(tenant, ca_cert_der) {
+        Ok(()) => format!(
+            "{commit_error}; the uncommitted tenant CA was rolled back and its predecessor restored"
+        ),
+        Err(rollback_error) => format!(
+            "{commit_error}; rollback of the uncommitted tenant CA also failed: {rollback_error}"
+        ),
+    }
+}
+
 /// The exact root route `path` names.
 fn root_route(path: &str) -> String {
     format!("{}/{}", selium_abi::uri::SEL_PREFIX, path)
+}
+
+/// Runs one mutation in the guest-wide commit lane.
+async fn serialised_mutation<R>(
+    lane: &tokio::sync::Mutex<()>,
+    mutation: impl std::future::Future<Output = R>,
+) -> R {
+    let _guard = lane.lock().await;
+    mutation.await
 }
 
 /// Records a domain→tenant mapping durably and publishes it to discovery.

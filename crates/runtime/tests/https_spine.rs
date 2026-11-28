@@ -22,6 +22,10 @@ use std::{sync::Arc, time::Duration};
 
 use selium_abi::{Capability, CapabilityGrant, ResourceClass, ResourceSelector};
 use selium_runtime::{RuntimeConfig, SystemGuestArg, SystemGuestDescriptor};
+use spine_common::{
+    BRIDGE_CERT_PEM, SpinePortGuard, StateRoot, discovery_descriptor, read_wasm,
+    runtime_in_state_root, seed_tls_blob_store, store_descriptor, wait_for_logs,
+};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
@@ -31,22 +35,29 @@ use tokio_rustls::TlsConnector;
 mod common;
 mod spine_common;
 
-use spine_common::{
-    BRIDGE_CERT_PEM, SpinePortGuard, StateRoot, discovery_descriptor, read_wasm,
-    runtime_in_state_root, seed_tls_blob_store, store_descriptor, wait_for_logs,
-};
-
 /// The connector's listener for this test. Port 443 needs privileges a test
 /// lane does not have; the connector takes the address as a bootstrap
 /// argument precisely so an external path can be exercised unprivileged.
 const CONNECTOR_ADDR: &str = "127.0.0.1:8443";
-/// The single-label Host that projects onto the root namespace, where the
-/// demo guest serves `sel:///`.
-const REQUEST_HOST: &str = "demo";
 /// Bound on the interpreted TLS handshake and the guest round trip.
 const EXCHANGE_BOUND: Duration = Duration::from_secs(300);
 /// Bound on observing the guests' own startup logs.
 const OBSERVATION_BOUND: Duration = Duration::from_secs(240);
+/// The single-label Host that projects onto the root namespace, where the
+/// demo guest serves `sel:///`.
+const REQUEST_HOST: &str = "demo";
+
+/// Opens one external TLS connection to the connector (no Selium SDK).
+async fn connect_external(connector: &TlsConnector) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let stream = TcpStream::connect(CONNECTOR_ADDR)
+        .await
+        .expect("connect to the connector");
+    let server_name = rustls_pki_types::ServerName::try_from("bridge").expect("server name");
+    connector
+        .connect(server_name, stream)
+        .await
+        .expect("TLS handshake")
+}
 
 // scenario: verification-gate/external-protocol-paths-have-real-end-to-end-evidence/external-https-client-reaches-application-guest
 // scenario: http-connector/edge-termination-of-http-1-1-over-tls/browser-grade-request
@@ -295,6 +306,42 @@ async fn external_https_client_reaches_a_real_application_guest() {
     assert_eq!(missing.0, 404, "an unregistered route returns exactly 404");
 }
 
+fn http_connector_descriptor(listen_addr: &str) -> SystemGuestDescriptor {
+    SystemGuestDescriptor {
+        name: "http-connector".to_string(),
+        module_id: "http-connector-module".to_string(),
+        module_bytes: read_wasm("selium-connector-http", "selium_connector_http.wasm"),
+        entrypoint: "connector_http".to_string(),
+        // A pointer argument keeps the leading `Context` injection intact
+        // (the runtime only wires the discovery handle for an empty or
+        // pointer-leading argument list).
+        arguments: vec![SystemGuestArg::Pointer(listen_addr.as_bytes().to_vec())],
+        grants: vec![
+            CapabilityGrant::new(
+                Capability::Network,
+                vec![ResourceSelector::ResourceClass(ResourceClass::TcpListener)],
+            ),
+            CapabilityGrant::new(
+                Capability::Network,
+                vec![ResourceSelector::ResourceClass(ResourceClass::TcpStream)],
+            ),
+            CapabilityGrant::new(
+                Capability::SharedMemory,
+                vec![ResourceSelector::ResourceClass(ResourceClass::SharedRegion)],
+            ),
+            CapabilityGrant::new(
+                Capability::HostQueue,
+                vec![ResourceSelector::ResourceClass(ResourceClass::HostQueue)],
+            ),
+        ],
+        tenant: None,
+        discovery_service: false,
+        // The host provisions the `sel-http` handler claim; serving guests
+        // pin their listeners to it.
+        handlers: vec!["sel-http".to_string()],
+    }
+}
+
 /// The connector must not fall back to plaintext when its certificate
 /// material is absent: it fails its startup loudly instead of serving an
 /// unauthenticated listener.
@@ -337,42 +384,6 @@ async fn http_connector_refuses_to_start_without_tls_material() {
     );
 }
 
-fn http_connector_descriptor(listen_addr: &str) -> SystemGuestDescriptor {
-    SystemGuestDescriptor {
-        name: "http-connector".to_string(),
-        module_id: "http-connector-module".to_string(),
-        module_bytes: read_wasm("selium-connector-http", "selium_connector_http.wasm"),
-        entrypoint: "connector_http".to_string(),
-        // A pointer argument keeps the leading `Context` injection intact
-        // (the runtime only wires the discovery handle for an empty or
-        // pointer-leading argument list).
-        arguments: vec![SystemGuestArg::Pointer(listen_addr.as_bytes().to_vec())],
-        grants: vec![
-            CapabilityGrant::new(
-                Capability::Network,
-                vec![ResourceSelector::ResourceClass(ResourceClass::TcpListener)],
-            ),
-            CapabilityGrant::new(
-                Capability::Network,
-                vec![ResourceSelector::ResourceClass(ResourceClass::TcpStream)],
-            ),
-            CapabilityGrant::new(
-                Capability::SharedMemory,
-                vec![ResourceSelector::ResourceClass(ResourceClass::SharedRegion)],
-            ),
-            CapabilityGrant::new(
-                Capability::HostQueue,
-                vec![ResourceSelector::ResourceClass(ResourceClass::HostQueue)],
-            ),
-        ],
-        tenant: None,
-        discovery_service: false,
-        // The host provisions the `sel-http` handler claim; serving guests
-        // pin their listeners to it.
-        handlers: vec!["sel-http".to_string()],
-    }
-}
-
 fn http_demo_descriptor() -> SystemGuestDescriptor {
     SystemGuestDescriptor {
         name: "http-demo".to_string(),
@@ -402,18 +413,6 @@ fn http_demo_descriptor() -> SystemGuestDescriptor {
         discovery_service: false,
         handlers: Vec::new(),
     }
-}
-
-/// Opens one external TLS connection to the connector (no Selium SDK).
-async fn connect_external(connector: &TlsConnector) -> tokio_rustls::client::TlsStream<TcpStream> {
-    let stream = TcpStream::connect(CONNECTOR_ADDR)
-        .await
-        .expect("connect to the connector");
-    let server_name = rustls_pki_types::ServerName::try_from("bridge").expect("server name");
-    connector
-        .connect(server_name, stream)
-        .await
-        .expect("TLS handshake")
 }
 
 /// Reads a chunked HTTP/1.1 response and returns the concatenated body.

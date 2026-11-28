@@ -848,6 +848,28 @@ async fn accountant(mut ctx: Context) -> anyhow::Result<()> {
     }
 }
 
+/// Acknowledges a policy control only after the durable commit and its
+/// post-commit application both succeed.
+fn acknowledge_control(
+    tenant: String,
+    commit: Result<(), String>,
+    apply: impl FnOnce() -> Result<(), String>,
+) -> AccountantControlResponse {
+    if let Err(error) = commit {
+        return AccountantControlResponse::Error {
+            context: format!("ledger commit failed: {error}"),
+        };
+    }
+    match apply() {
+        Ok(()) => AccountantControlResponse::Updated { tenant },
+        Err(error) => AccountantControlResponse::Error {
+            context: format!(
+                "policy committed but enforcement is incomplete ({error}); restart reconciles the committed intent"
+            ),
+        },
+    }
+}
+
 /// Appends one ledger record. Returns the encode/append failure so policy
 /// controls can refuse acknowledgement; bookkeeping callers log it.
 ///
@@ -876,37 +898,6 @@ async fn append_ledger(
             .map_err(|error| format!("sync failed: {error}"))?;
     }
     Ok(())
-}
-
-/// Acknowledges a policy control only after the durable commit and its
-/// post-commit application both succeed.
-fn acknowledge_control(
-    tenant: String,
-    commit: Result<(), String>,
-    apply: impl FnOnce() -> Result<(), String>,
-) -> AccountantControlResponse {
-    if let Err(error) = commit {
-        return AccountantControlResponse::Error {
-            context: format!("ledger commit failed: {error}"),
-        };
-    }
-    match apply() {
-        Ok(()) => AccountantControlResponse::Updated { tenant },
-        Err(error) => AccountantControlResponse::Error {
-            context: format!(
-                "policy committed but enforcement is incomplete ({error}); restart reconciles the committed intent"
-            ),
-        },
-    }
-}
-
-/// Runs one ledger mutation in the guest-wide commit lane.
-async fn serialised_mutation<R>(
-    lane: &tokio::sync::Mutex<()>,
-    mutation: impl std::future::Future<Output = R>,
-) -> R {
-    let _guard = lane.lock().await;
-    mutation.await
 }
 
 /// Applies one operator/billing control in the durable commit lane.
@@ -1072,6 +1063,40 @@ fn bucket_second(bucket: &MeteringBucket) -> u64 {
     bucket.published_unix_s - (bucket.published_unix_s % WINDOW_SECS)
 }
 
+/// Appends a completed window and only then projects and enforces each record.
+/// Controls use the same lane, so their ledger and projection orders agree.
+async fn commit_due_window(
+    shared: &Arc<Mutex<Shared>>,
+    ledger: &DurableLog,
+    mutations: &tokio::sync::Mutex<()>,
+) {
+    serialised_mutation(mutations, async {
+        let records = {
+            let mut shared = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            roll_due(&mut shared)
+        };
+        for record in records {
+            if let Err(error) = append_ledger(ledger, &record, false).await {
+                warn!("accountant: window ledger append failed: {error}");
+                break;
+            }
+            if let LedgerRecord::Window { tenant, .. } = &record {
+                let tenant = tenant.clone();
+                let mut shared = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                shared.apply_policy(record);
+                if let Err(error) = shared.author_enforcement(&tenant) {
+                    warn!(tenant, "accountant: window enforcement incomplete: {error}");
+                }
+            }
+        }
+    })
+    .await;
+}
+
 /// Builds one live table over its own `LiveTable` ring, returning the ring id
 /// and the table.
 fn create_live_table(capacity: u64) -> selium_wire::Result<(u64, NarrowingLiveTable)> {
@@ -1151,40 +1176,6 @@ fn roll_due(shared: &mut Shared) -> Vec<LedgerRecord> {
     }
 }
 
-/// Appends a completed window and only then projects and enforces each record.
-/// Controls use the same lane, so their ledger and projection orders agree.
-async fn commit_due_window(
-    shared: &Arc<Mutex<Shared>>,
-    ledger: &DurableLog,
-    mutations: &tokio::sync::Mutex<()>,
-) {
-    serialised_mutation(mutations, async {
-        let records = {
-            let mut shared = shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            roll_due(&mut shared)
-        };
-        for record in records {
-            if let Err(error) = append_ledger(ledger, &record, false).await {
-                warn!("accountant: window ledger append failed: {error}");
-                break;
-            }
-            if let LedgerRecord::Window { tenant, .. } = &record {
-                let tenant = tenant.clone();
-                let mut shared = shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                shared.apply_policy(record);
-                if let Err(error) = shared.author_enforcement(&tenant) {
-                    warn!(tenant, "accountant: window enforcement incomplete: {error}");
-                }
-            }
-        }
-    })
-    .await;
-}
-
 /// The rolling loop: drains bookkeeper buckets into the current minute window
 /// and rolls a completed window into the ledger, re-evaluating enforcement.
 async fn roll_loop(
@@ -1238,6 +1229,15 @@ async fn roll_loop(
 /// The exact root route `path` names.
 fn root_route(path: &str) -> String {
     format!("{}/{}", selium_abi::uri::SEL_PREFIX, path)
+}
+
+/// Runs one ledger mutation in the guest-wide commit lane.
+async fn serialised_mutation<R>(
+    lane: &tokio::sync::Mutex<()>,
+    mutation: impl std::future::Future<Output = R>,
+) -> R {
+    let _guard = lane.lock().await;
+    mutation.await
 }
 
 /// Syncs the process inventory from lifecycle activity events since `cursor`.

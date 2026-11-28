@@ -20,18 +20,6 @@ pub fn bad_gateway_response() -> HttpResponse {
     )
 }
 
-/// Typed 500 response for transport-level failures.
-pub fn internal_error_response() -> HttpResponse {
-    HttpResponse::new(
-        500,
-        vec![HttpHeader::new(
-            "content-type".to_string(),
-            "text/plain".to_string(),
-        )],
-        b"Internal Server Error".to_vec(),
-    )
-}
-
 /// Typed 400 response for malformed request framing.
 pub fn bad_request_response() -> HttpResponse {
     HttpResponse::new(
@@ -41,6 +29,18 @@ pub fn bad_request_response() -> HttpResponse {
             "text/plain".to_string(),
         )],
         b"Bad Request".to_vec(),
+    )
+}
+
+/// Typed 500 response for transport-level failures.
+pub fn internal_error_response() -> HttpResponse {
+    HttpResponse::new(
+        500,
+        vec![HttpHeader::new(
+            "content-type".to_string(),
+            "text/plain".to_string(),
+        )],
+        b"Internal Server Error".to_vec(),
     )
 }
 

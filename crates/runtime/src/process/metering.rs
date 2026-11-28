@@ -3,8 +3,7 @@
 use selium_abi::{ProcessId, ResourceClass};
 use wasmtiny::WasmValue;
 
-use crate::Runtime;
-use crate::runtime::CpuBudgetWindow;
+use crate::{Runtime, runtime::CpuBudgetWindow};
 
 impl Runtime {
     /// Projects a metering observation into the kernel.
@@ -185,6 +184,31 @@ pub(super) fn entrypoint_completed(results: &[WasmValue]) -> bool {
     results.first() == Some(&WasmValue::I32(1))
 }
 
+/// The wall-clock minute index (`unix_seconds / 60`) that process CPU budget
+/// windows are aligned to — the same UTC-minute boundaries the accountant's
+/// per-minute billing windows use, so a process's budget window matches its
+/// billing window. A pre-epoch system clock falls back to a process-monotonic
+/// minute so windows still roll rather than pinning at zero.
+pub(super) fn wall_clock_window_index() -> u64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_secs() / 60,
+        Err(_) => {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            EPOCH
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_secs()
+                / 60
+        }
+    }
+}
+
+/// A process's engine execution budget for a window: the window's anchored
+/// start count plus the tenant's ceiling (`None` = unbounded).
+pub(super) fn window_budget(window_start_instructions: u64, ceiling: Option<u64>) -> Option<u64> {
+    ceiling.map(|ceiling| window_start_instructions.saturating_add(ceiling))
+}
+
 /// Reads a guest execution's cumulative executed-instruction count, or `None`
 /// when its instance is unavailable.
 fn instructions_of(execution: &crate::bootstrap::GuestExecution) -> Option<u64> {
@@ -217,29 +241,4 @@ fn set_execution_budget(execution: &crate::bootstrap::GuestExecution, budget: Op
             drop(mt.set_execution_budget(budget));
         }
     }
-}
-
-/// The wall-clock minute index (`unix_seconds / 60`) that process CPU budget
-/// windows are aligned to — the same UTC-minute boundaries the accountant's
-/// per-minute billing windows use, so a process's budget window matches its
-/// billing window. A pre-epoch system clock falls back to a process-monotonic
-/// minute so windows still roll rather than pinning at zero.
-pub(super) fn wall_clock_window_index() -> u64 {
-    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(elapsed) => elapsed.as_secs() / 60,
-        Err(_) => {
-            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            EPOCH
-                .get_or_init(std::time::Instant::now)
-                .elapsed()
-                .as_secs()
-                / 60
-        }
-    }
-}
-
-/// A process's engine execution budget for a window: the window's anchored
-/// start count plus the tenant's ceiling (`None` = unbounded).
-pub(super) fn window_budget(window_start_instructions: u64, ceiling: Option<u64>) -> Option<u64> {
-    ceiling.map(|ceiling| window_start_instructions.saturating_add(ceiling))
 }

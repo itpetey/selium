@@ -473,6 +473,40 @@ pub(crate) fn operator_descriptor_named(
     }
 }
 
+/// Boots a resident probe that lists the current discovery domain table.
+pub(crate) fn probe_domains(runtime: &Runtime, name: &str) -> u64 {
+    let report = runtime
+        .bootstrap_system_guests(RuntimeConfig {
+            start_discovery: false,
+            system_guests: vec![SystemGuestDescriptor {
+                name: name.to_string(),
+                module_id: format!("{name}-module"),
+                module_bytes: read_wasm("selium-discovery-probe", "selium_discovery_probe.wasm"),
+                entrypoint: "discovery_probe".to_string(),
+                arguments: vec![
+                    SystemGuestArg::Pointer(Vec::new()),
+                    SystemGuestArg::Integer(13),
+                ],
+                grants: vec![
+                    CapabilityGrant::new(
+                        Capability::HostQueue,
+                        vec![ResourceSelector::ResourceClass(ResourceClass::HostQueue)],
+                    ),
+                    CapabilityGrant::new(
+                        Capability::SharedMemory,
+                        vec![ResourceSelector::ResourceClass(ResourceClass::SharedRegion)],
+                    ),
+                ],
+                tenant: None,
+                discovery_service: false,
+                handlers: Vec::new(),
+            }],
+            state_dir: None,
+        })
+        .expect("bootstrap domain-list probe");
+    report.guests.first().expect("domain-list probe").process_id
+}
+
 /// Reads a blob's content out of the store's own layout.
 pub(crate) fn read_blob(runtime: &Runtime, store: &str, blob_id: &str) -> Option<Vec<u8>> {
     let volumes = runtime.kernel().volumes();
@@ -642,40 +676,6 @@ pub(crate) fn store_descriptor(_dependencies: Vec<String>) -> SystemGuestDescrip
         discovery_service: false,
         handlers: Vec::new(),
     }
-}
-
-/// Boots a resident probe that lists the current discovery domain table.
-pub(crate) fn probe_domains(runtime: &Runtime, name: &str) -> u64 {
-    let report = runtime
-        .bootstrap_system_guests(RuntimeConfig {
-            start_discovery: false,
-            system_guests: vec![SystemGuestDescriptor {
-                name: name.to_string(),
-                module_id: format!("{name}-module"),
-                module_bytes: read_wasm("selium-discovery-probe", "selium_discovery_probe.wasm"),
-                entrypoint: "discovery_probe".to_string(),
-                arguments: vec![
-                    SystemGuestArg::Pointer(Vec::new()),
-                    SystemGuestArg::Integer(13),
-                ],
-                grants: vec![
-                    CapabilityGrant::new(
-                        Capability::HostQueue,
-                        vec![ResourceSelector::ResourceClass(ResourceClass::HostQueue)],
-                    ),
-                    CapabilityGrant::new(
-                        Capability::SharedMemory,
-                        vec![ResourceSelector::ResourceClass(ResourceClass::SharedRegion)],
-                    ),
-                ],
-                tenant: None,
-                discovery_service: false,
-                handlers: Vec::new(),
-            }],
-            state_dir: None,
-        })
-        .expect("bootstrap domain-list probe");
-    report.guests.first().expect("domain-list probe").process_id
 }
 
 #[expect(clippy::panic, reason = "test helper")]

@@ -7,9 +7,9 @@
 //! the dispatcher's arms are the only callers, and the hostcall suite asserts
 //! the same codes, messages, and ownership records.
 
+use super::HostOperationState;
 use selium_abi::{AbiError, AbiErrorCode, Capability, HostcallOutput, ProcessId, ResourceClass};
 
-use super::HostOperationState;
 use crate::Runtime;
 
 impl Runtime {

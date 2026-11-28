@@ -20,35 +20,15 @@ struct MockTransport(DuplexStream);
 #[derive(Default)]
 struct MockArbiter(AtomicU64);
 
-impl selium_wire::TableWriterArbiter for MockArbiter {
-    fn claim_table_writer(&self, claim: u64) -> Result<bool> {
-        Ok(self
-            .0
-            .compare_exchange(0, claim, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok())
-    }
-
-    fn release_table_writer(&self, claim: u64) -> Result<()> {
-        if self
-            .0
-            .compare_exchange(claim, 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            Ok(())
-        } else {
-            Err(selium_wire::Error::TableAuthorityConflict {
-                topic: "mock authority changed during release".to_string(),
-            })
-        }
-    }
-}
-
-thread_local! {
-    static MOCK_ARBITER: Arc<MockArbiter> = Arc::new(MockArbiter::default());
-}
-
 #[derive(Debug, Clone, PartialEq)]
 struct Greeting(String);
+
+/// Transport whose reads fail with an overwrite error, used to prove the
+/// framed reader surfaces it instead of reporting an empty read.
+struct OverwriteTransport;
+
+/// Transport with a fixed generation counter and no readable frames.
+struct GenerationTransport(u64);
 
 impl AsyncRead for MockTransport {
     fn poll_read(
@@ -111,6 +91,29 @@ impl MessageTransport for MockTransport {
     }
 }
 
+impl selium_wire::TableWriterArbiter for MockArbiter {
+    fn claim_table_writer(&self, claim: u64) -> Result<bool> {
+        Ok(self
+            .0
+            .compare_exchange(0, claim, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok())
+    }
+
+    fn release_table_writer(&self, claim: u64) -> Result<()> {
+        if self
+            .0
+            .compare_exchange(claim, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            Ok(())
+        } else {
+            Err(selium_wire::Error::TableAuthorityConflict {
+                topic: "mock authority changed during release".to_string(),
+            })
+        }
+    }
+}
+
 impl FlatMsg for Greeting {
     fn encode(value: &Self) -> Vec<u8> {
         value.0.clone().into_bytes()
@@ -121,6 +124,124 @@ impl FlatMsg for Greeting {
             |_error| flatbuffers::InvalidFlatbuffer::ApparentSizeTooLarge,
         )?))
     }
+}
+
+impl AsyncRead for OverwriteTransport {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::other(
+            "transport overwrote unread bytes",
+        )))
+    }
+}
+
+impl AsyncWrite for OverwriteTransport {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl MessageTransport for OverwriteTransport {
+    type Error = std::io::Error;
+
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<bool>> {
+        std::task::Poll::Ready(Ok(true))
+    }
+
+    fn poll_peer_closed(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<bool>> {
+        std::task::Poll::Ready(Ok(false))
+    }
+
+    fn generation(&self) -> Result<u64> {
+        Ok(0)
+    }
+}
+
+impl AsyncRead for GenerationTransport {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl AsyncWrite for GenerationTransport {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl MessageTransport for GenerationTransport {
+    type Error = std::io::Error;
+
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<bool>> {
+        std::task::Poll::Ready(Ok(false))
+    }
+
+    fn poll_peer_closed(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<bool>> {
+        std::task::Poll::Ready(Ok(false))
+    }
+
+    fn generation(&self) -> Result<u64> {
+        Ok(self.0)
+    }
+}
+
+thread_local! {
+    static MOCK_ARBITER: Arc<MockArbiter> = Arc::new(MockArbiter::default());
 }
 
 #[test]
@@ -134,58 +255,41 @@ fn frame_header_round_trip() {
     let decoded = FrameHeader::decode(&encoded).unwrap();
     assert_eq!(decoded, header);
 }
-// scenario: selium-guest-macros/wire-parameter-on-schema-macro/wire-parameter-triggers-wire-type-generation
-// scenario: selium-guest-macros/generic-parameter-auto-detection-for-byte-fields/direct-generic-field-detection
-// scenario: selium-guest-macros/generic-parameter-auto-detection-for-byte-fields/concrete-type-field-is-not-detected-as-generic
-// scenario: selium-guest-macros/bridge-encode-impl-for-generic-types/encode-serialises-generics-to-bytes
-// scenario: selium-guest-macros/bridge-encode-impl-for-generic-types/encode-handles-none-option-scalars
-// scenario: selium-guest-macros/bridge-decode-impl-for-generic-types/decode-reconstructs-generics-from-bytes
-// scenario: selium-guest-macros/bridge-decode-impl-for-generic-types/decode-handles-zero-sentinel-as-none
 
-/// 1.4: `LiveTable::sync_async` parks on the transport's read waker for
-/// remote writes instead of spinning, then applies the mutation to the local
-/// materialised view.
-// scenario: selium-guest/live-table-mutation-has-one-authority/competing-writers-attempt-cas
-// scenario: selium-guest/live-table-mutation-has-one-authority/api-lacks-an-arbiter
-#[tokio::test]
-async fn live_table_write_authority_is_exclusive_and_cas_conflicts_are_deterministic() {
-    use selium_wire::{LiveTable, TableWriterAuthority, error::Error};
-
-    let authority = TableWriterAuthority::claim("mock.cas-authority").expect("claim");
-
-    // Loopback pair: the table's publisher feeds its own subscriber.
-    let (write, read) = tokio::io::duplex(64 * 1024);
-    let publisher = Publisher::new(FramedWrite::new(MockTransport(write)));
-    let subscriber = Subscriber::new(FramedRead::new(MockTransport(read)), None);
-    let table: LiveTable<String, u64, _> =
-        LiveTable::new(authority, publisher, subscriber).expect("table");
-
-    let (other_write, other_read) = tokio::io::duplex(1024);
-    let competing: selium_wire::Result<LiveTable<String, u64, _>> = LiveTable::new(
-        TableWriterAuthority::claim("mock.cas-authority-alias").expect("alias claim"),
-        Publisher::new(FramedWrite::new(MockTransport(other_write))),
-        Subscriber::new(FramedRead::new(MockTransport(other_read)), None),
-    );
+// scenario: transport-abstraction/messagetransport-trait/transport-signals-empty
+#[test]
+fn framed_read_reports_an_empty_transport_without_spinning() {
+    let mut read = FramedRead::<GenerationTransport>::new(GenerationTransport(0));
     assert!(
-        matches!(competing, Err(Error::TableAuthorityConflict { .. })),
-        "a competing writer on the same arbiter must fail loudly"
+        !read.poll_ready().expect("readiness probe"),
+        "an empty transport signals `no frame ready`, not an error"
     );
-
-    table.set("k".to_string(), 1).expect("set");
-    assert!(matches!(
-        table.compare_and_set("k".to_string(), 0, 2),
-        Err(Error::CasConflict { .. })
-    ));
-    let version = table
-        .compare_and_set("k".to_string(), 1, 2)
-        .expect("matching version applies");
-    assert!(matches!(
-        table.compare_and_set("k".to_string(), 1, 3),
-        Err(Error::CasConflict { .. })
-    ));
-    assert!(version >= 2);
-    assert_eq!(table.get(&"k".to_string()).expect("get"), Some(2));
 }
+
+// scenario: framed-io/framedread-exposes-generation-counter/read-generation-counter
+#[test]
+fn framed_read_reports_the_transport_generation() {
+    let read = FramedRead::<GenerationTransport>::new(GenerationTransport(41));
+    assert_eq!(
+        read.generation().expect("generation counter"),
+        41,
+        "the framed reader exposes the transport's generation"
+    );
+}
+
+// scenario: framed-io/framedread-type/underlying-transport-returns-overwrite-error
+#[test]
+fn framed_read_surfaces_a_transport_overwrite_error() {
+    let mut read = FramedRead::<OverwriteTransport>::new(OverwriteTransport);
+    let error = read
+        .read_frame()
+        .expect_err("an overwrite is an error, not an empty read");
+    assert!(
+        error.to_string().contains("overwrote unread bytes"),
+        "the transport's overwrite diagnosis must reach the caller: {error}"
+    );
+}
+
 // scenario: selium-guest-macros/generic-parameter-auto-detection-for-byte-fields/option-wrapped-generic-field-detection
 
 #[tokio::test]
@@ -240,6 +344,59 @@ async fn live_table_sync_async_reads_remote_writes_without_spinning() {
 
     assert_eq!(table.get(&"alpha".to_string()).expect("get"), Some(10u64));
     remote_task.await.expect("remote task");
+}
+
+// scenario: selium-guest-macros/wire-parameter-on-schema-macro/wire-parameter-triggers-wire-type-generation
+// scenario: selium-guest-macros/generic-parameter-auto-detection-for-byte-fields/direct-generic-field-detection
+// scenario: selium-guest-macros/generic-parameter-auto-detection-for-byte-fields/concrete-type-field-is-not-detected-as-generic
+// scenario: selium-guest-macros/bridge-encode-impl-for-generic-types/encode-serialises-generics-to-bytes
+// scenario: selium-guest-macros/bridge-encode-impl-for-generic-types/encode-handles-none-option-scalars
+// scenario: selium-guest-macros/bridge-decode-impl-for-generic-types/decode-reconstructs-generics-from-bytes
+// scenario: selium-guest-macros/bridge-decode-impl-for-generic-types/decode-handles-zero-sentinel-as-none
+
+/// 1.4: `LiveTable::sync_async` parks on the transport's read waker for
+/// remote writes instead of spinning, then applies the mutation to the local
+/// materialised view.
+// scenario: selium-guest/live-table-mutation-has-one-authority/competing-writers-attempt-cas
+// scenario: selium-guest/live-table-mutation-has-one-authority/api-lacks-an-arbiter
+#[tokio::test]
+async fn live_table_write_authority_is_exclusive_and_cas_conflicts_are_deterministic() {
+    use selium_wire::{LiveTable, TableWriterAuthority, error::Error};
+
+    let authority = TableWriterAuthority::claim("mock.cas-authority").expect("claim");
+
+    // Loopback pair: the table's publisher feeds its own subscriber.
+    let (write, read) = tokio::io::duplex(64 * 1024);
+    let publisher = Publisher::new(FramedWrite::new(MockTransport(write)));
+    let subscriber = Subscriber::new(FramedRead::new(MockTransport(read)), None);
+    let table: LiveTable<String, u64, _> =
+        LiveTable::new(authority, publisher, subscriber).expect("table");
+
+    let (other_write, other_read) = tokio::io::duplex(1024);
+    let competing: selium_wire::Result<LiveTable<String, u64, _>> = LiveTable::new(
+        TableWriterAuthority::claim("mock.cas-authority-alias").expect("alias claim"),
+        Publisher::new(FramedWrite::new(MockTransport(other_write))),
+        Subscriber::new(FramedRead::new(MockTransport(other_read)), None),
+    );
+    assert!(
+        matches!(competing, Err(Error::TableAuthorityConflict { .. })),
+        "a competing writer on the same arbiter must fail loudly"
+    );
+
+    table.set("k".to_string(), 1).expect("set");
+    assert!(matches!(
+        table.compare_and_set("k".to_string(), 0, 2),
+        Err(Error::CasConflict { .. })
+    ));
+    let version = table
+        .compare_and_set("k".to_string(), 1, 2)
+        .expect("matching version applies");
+    assert!(matches!(
+        table.compare_and_set("k".to_string(), 1, 3),
+        Err(Error::CasConflict { .. })
+    ));
+    assert!(version >= 2);
+    assert_eq!(table.get(&"k".to_string()).expect("get"), Some(2));
 }
 
 #[test]
@@ -329,159 +486,4 @@ async fn subscriber_parks_on_socket_until_frame_arrives() {
     );
 
     writer.await.expect("writer task");
-}
-
-/// Transport whose reads fail with an overwrite error, used to prove the
-/// framed reader surfaces it instead of reporting an empty read.
-struct OverwriteTransport;
-
-impl AsyncRead for OverwriteTransport {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-        _buf: &mut ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Err(std::io::Error::other(
-            "transport overwrote unread bytes",
-        )))
-    }
-}
-
-impl AsyncWrite for OverwriteTransport {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::task::Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-}
-
-impl MessageTransport for OverwriteTransport {
-    type Error = std::io::Error;
-
-    fn poll_ready(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<bool>> {
-        std::task::Poll::Ready(Ok(true))
-    }
-
-    fn poll_peer_closed(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<bool>> {
-        std::task::Poll::Ready(Ok(false))
-    }
-
-    fn generation(&self) -> Result<u64> {
-        Ok(0)
-    }
-}
-
-/// Transport with a fixed generation counter and no readable frames.
-struct GenerationTransport(u64);
-
-impl AsyncRead for GenerationTransport {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-        _buf: &mut ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Pending
-    }
-}
-
-impl AsyncWrite for GenerationTransport {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::task::Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-}
-
-impl MessageTransport for GenerationTransport {
-    type Error = std::io::Error;
-
-    fn poll_ready(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<bool>> {
-        std::task::Poll::Ready(Ok(false))
-    }
-
-    fn poll_peer_closed(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<bool>> {
-        std::task::Poll::Ready(Ok(false))
-    }
-
-    fn generation(&self) -> Result<u64> {
-        Ok(self.0)
-    }
-}
-
-// scenario: framed-io/framedread-type/underlying-transport-returns-overwrite-error
-#[test]
-fn framed_read_surfaces_a_transport_overwrite_error() {
-    let mut read = FramedRead::<OverwriteTransport>::new(OverwriteTransport);
-    let error = read
-        .read_frame()
-        .expect_err("an overwrite is an error, not an empty read");
-    assert!(
-        error.to_string().contains("overwrote unread bytes"),
-        "the transport's overwrite diagnosis must reach the caller: {error}"
-    );
-}
-
-// scenario: framed-io/framedread-exposes-generation-counter/read-generation-counter
-#[test]
-fn framed_read_reports_the_transport_generation() {
-    let read = FramedRead::<GenerationTransport>::new(GenerationTransport(41));
-    assert_eq!(
-        read.generation().expect("generation counter"),
-        41,
-        "the framed reader exposes the transport's generation"
-    );
-}
-
-// scenario: transport-abstraction/messagetransport-trait/transport-signals-empty
-#[test]
-fn framed_read_reports_an_empty_transport_without_spinning() {
-    let mut read = FramedRead::<GenerationTransport>::new(GenerationTransport(0));
-    assert!(
-        !read.poll_ready().expect("readiness probe"),
-        "an empty transport signals `no frame ready`, not an error"
-    );
 }

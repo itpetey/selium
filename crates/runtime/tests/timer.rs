@@ -72,6 +72,24 @@ fn completed_guest_releases_its_log_channel_mapping() {
     }
 }
 
+/// The greatest supported sleep duration stays pending at creation and on an
+/// immediate poll.
+// scenario: sleep-hostcall/sleep-hostcall-variant/sleep-operation-dropped-before-completion
+// scenario: sleep-hostcall/sleep-requests-have-bounded-deadline-arithmetic/maximum-accepted-duration
+#[test]
+fn maximum_supported_sleep_remains_pending() {
+    let runtime = Runtime::default();
+    let pid = spawn_guest(&runtime, "timer-max");
+    let millis = selium_abi::MAX_SLEEP_MILLIS;
+    let (status, op_id) = runtime.begin_hostcall(pid, HostcallRequest::Sleep { millis });
+    assert_eq!(status, selium_abi::HOSTCALL_STATUS_PENDING);
+    assert!(matches!(
+        runtime.poll_hostcall(pid, op_id),
+        CompletionState::Pending { .. }
+    ));
+    assert!(runtime.drop_hostcall(pid, op_id));
+}
+
 /// Multiple concurrent sleep hostcalls should all complete independently.
 #[test]
 fn multiple_concurrent_sleeps_complete() {
@@ -135,6 +153,7 @@ fn multiple_concurrent_sleeps_complete() {
         "all three sleeps should take at least 90ms total: {total:?}"
     );
 }
+
 // scenario: channel-wake-wait/timer-completion/sleep-completes
 // scenario: selium-abi/sleep-hostcall-variant/sleep-operation-created
 // scenario: selium-abi/sleep-hostcall-variant/sleep-operation-polled-before-deadline
@@ -182,6 +201,23 @@ fn sleep_50ms_completes_at_or_after_deadline() {
     );
 }
 
+/// A hostile maximum duration must be rejected with a typed error, must not
+/// panic the host, and must leave no timer queued.
+// scenario: sleep-hostcall/sleep-requests-have-bounded-deadline-arithmetic/maximum-duration-is-hostile
+#[test]
+fn sleep_u64_max_is_rejected_without_allocating_a_timer() {
+    let runtime = Runtime::default();
+    let pid = spawn_guest(&runtime, "timer-hostile");
+
+    let (status, op_id) = runtime.begin_hostcall(pid, HostcallRequest::Sleep { millis: u64::MAX });
+    assert_eq!(status, selium_abi::HOSTCALL_STATUS_FAILED);
+    match runtime.poll_hostcall(pid, op_id) {
+        CompletionState::Failed(error) => assert_eq!(error.code, AbiErrorCode::MalformedPayload),
+        other => panic!("expected a MalformedPayload failure, got {other:?}"),
+    }
+    assert_eq!(runtime.pending_timer_count(), 0);
+}
+
 /// A zero-millisecond sleep should complete immediately.
 // scenario: sleep-hostcall/sleep-hostcall-variant/sleep-with-zero-duration
 #[test]
@@ -210,41 +246,6 @@ fn sleep_zero_completes_immediately() {
         }
         other => panic!("expected Ready or Pending for 0ms sleep, got {other:?}"),
     }
-}
-
-/// A hostile maximum duration must be rejected with a typed error, must not
-/// panic the host, and must leave no timer queued.
-// scenario: sleep-hostcall/sleep-requests-have-bounded-deadline-arithmetic/maximum-duration-is-hostile
-#[test]
-fn sleep_u64_max_is_rejected_without_allocating_a_timer() {
-    let runtime = Runtime::default();
-    let pid = spawn_guest(&runtime, "timer-hostile");
-
-    let (status, op_id) = runtime.begin_hostcall(pid, HostcallRequest::Sleep { millis: u64::MAX });
-    assert_eq!(status, selium_abi::HOSTCALL_STATUS_FAILED);
-    match runtime.poll_hostcall(pid, op_id) {
-        CompletionState::Failed(error) => assert_eq!(error.code, AbiErrorCode::MalformedPayload),
-        other => panic!("expected a MalformedPayload failure, got {other:?}"),
-    }
-    assert_eq!(runtime.pending_timer_count(), 0);
-}
-
-/// The greatest supported sleep duration stays pending at creation and on an
-/// immediate poll.
-// scenario: sleep-hostcall/sleep-hostcall-variant/sleep-operation-dropped-before-completion
-// scenario: sleep-hostcall/sleep-requests-have-bounded-deadline-arithmetic/maximum-accepted-duration
-#[test]
-fn maximum_supported_sleep_remains_pending() {
-    let runtime = Runtime::default();
-    let pid = spawn_guest(&runtime, "timer-max");
-    let millis = selium_abi::MAX_SLEEP_MILLIS;
-    let (status, op_id) = runtime.begin_hostcall(pid, HostcallRequest::Sleep { millis });
-    assert_eq!(status, selium_abi::HOSTCALL_STATUS_PENDING);
-    assert!(matches!(
-        runtime.poll_hostcall(pid, op_id),
-        CompletionState::Pending { .. }
-    ));
-    assert!(runtime.drop_hostcall(pid, op_id));
 }
 
 /// Spawns a minimal guest with shared-memory grants.

@@ -49,6 +49,11 @@ const GRANT_TABLE_ROUTE: &str = "sel:///identity-grants";
 /// The accountant guest's published narrowing table route.
 const NARROWING_TABLE_ROUTE: &str = "sel:///accounting-narrowing";
 
+// A table view attached to a discovery-resolved shared region.
+trait AttachedTable {
+    fn resource_id(&self) -> Option<u64>;
+}
+
 /// The identity-published grant table: a `fingerprint -> baseline grants` live
 /// table read at handoff conferral. Replaces the interim `IdentityGrantMap`
 /// stub. Until the table is attached (`Some`), every fingerprint is unknown and
@@ -115,6 +120,12 @@ impl GrantTable {
     }
 }
 
+impl AttachedTable for GrantTable {
+    fn resource_id(&self) -> Option<u64> {
+        self.resource_id
+    }
+}
+
 impl NarrowingTable {
     /// Builds an empty (unattached) narrowing table: every tenant un-narrowed.
     pub fn empty() -> Self {
@@ -152,17 +163,6 @@ impl NarrowingTable {
             .flatten()
             .unwrap_or_default();
         selium_abi::decode_rkyv::<Vec<Capability>>(&bytes).unwrap_or_default()
-    }
-}
-
-// A table view attached to a discovery-resolved shared region.
-trait AttachedTable {
-    fn resource_id(&self) -> Option<u64>;
-}
-
-impl AttachedTable for GrantTable {
-    fn resource_id(&self) -> Option<u64> {
-        self.resource_id
     }
 }
 

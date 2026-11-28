@@ -28,7 +28,21 @@
 //! explicitly accepted. Intersection semantics apply: all selectors in a grant
 //! must match for the grant to apply to a given scope context.
 
+pub use capability::*;
+pub use codec::*;
+pub use constants::*;
+pub use error::*;
+pub use hostcall::*;
+pub use network::*;
+pub use process::*;
+pub use resource::*;
+
+mod capability;
 pub mod client_identity;
+mod codec;
+mod constants;
+mod error;
+mod hostcall;
 /// Layout constants for the guest wake mailbox shared with the host.
 ///
 /// The mailbox carries two wake channels:
@@ -98,25 +112,10 @@ pub mod mailbox {
         }
     }
 }
-pub mod uri;
-
-mod capability;
-mod codec;
-mod constants;
-mod error;
-mod hostcall;
 mod network;
 mod process;
 mod resource;
-
-pub use capability::*;
-pub use codec::*;
-pub use constants::*;
-pub use error::*;
-pub use hostcall::*;
-pub use network::*;
-pub use process::*;
-pub use resource::*;
+pub mod uri;
 
 #[cfg(test)]
 mod tests;

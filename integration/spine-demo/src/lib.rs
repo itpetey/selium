@@ -6,9 +6,9 @@
 //! `spine` integration test deploys this guest and asserts on its output.
 
 use anyhow::Context as _;
-use selium_guest::entrypoint;
 use selium_guest::{
     Channel, ChannelBackpressure, FramedRead, FramedWrite, Publisher, ShmTransport, Subscriber,
+    entrypoint,
 };
 
 /// Channel capacity for the pub/sub round trip.

@@ -86,15 +86,6 @@ enum FrameState {
     Payload { remaining: u64 },
 }
 
-impl Default for FrameState {
-    fn default() -> Self {
-        Self::Header {
-            bytes: [0; FrameHeader::ENCODED_SIZE],
-            filled: 0,
-        }
-    }
-}
-
 /// The ring reader underlying a [`ByteStreamReader`].
 enum StreamReader {
     /// Non-blocking reader; not tracked in the ring's reader positions.
@@ -286,6 +277,16 @@ impl AsyncRead for ByteStreamReader {
 
 // SAFETY: see the `Send` impl on `ByteStream`.
 unsafe impl Send for ByteStreamReader {}
+
+impl Default for FrameState {
+    fn default() -> Self {
+        Self::Header {
+            bytes: [0; FrameHeader::ENCODED_SIZE],
+            filled: 0,
+        }
+    }
+}
+
 impl StreamReader {
     fn poll_read_frame(
         mut self: Pin<&mut Self>,

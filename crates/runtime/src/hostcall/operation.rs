@@ -8,13 +8,13 @@
 
 use std::{collections::HashMap, time::Instant};
 
+use super::{HostOperation, HostOperationState, MAX_OPERATIONS_PER_PROCESS};
 use selium_abi::{
     AbiError, AbiErrorCode, CompletionState, HostcallOutput, HostcallRequest, OperationId,
     ProcessId, ResourceClass, TaskId,
 };
 use wasmtiny::runtime::SharedMemory;
 
-use super::{HostOperation, HostOperationState, MAX_OPERATIONS_PER_PROCESS};
 use crate::{Runtime, error::kernel_error};
 
 impl Runtime {

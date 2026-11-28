@@ -6,13 +6,12 @@
 //! quota, region, and ownership records unless the allocation commits, so a
 //! failure at any point leaves nothing behind.
 
+use super::{HostOperationState, quota::QuotaReservation};
 use selium_abi::{
     AbiError, AbiErrorCode, Capability, HostcallOutput, ProcessId, ResourceClass, SharedResourceId,
 };
 use selium_service::DiscoveryRequest;
 
-use super::HostOperationState;
-use super::quota::QuotaReservation;
 use crate::{Runtime, error::kernel_error};
 
 /// A region allocation reservation: quota, kernel region, and ownership

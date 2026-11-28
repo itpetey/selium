@@ -87,20 +87,6 @@ pub(crate) fn read_guest_memory(
     Ok(bytes)
 }
 
-/// Returns the highest address the guest can access through owned pages or a
-/// live shared range. This is an upper bound used before allocation; the
-/// memory backend still performs the exact per-range check.
-fn guest_memory_limit(memory: &wasmtiny::runtime::Memory) -> usize {
-    let owned = memory.len_bytes();
-    let shared = memory
-        .shared_ranges()
-        .iter()
-        .map(|range| range.page_offset as usize * WASM_PAGE_SIZE as usize + range.len as usize)
-        .max()
-        .unwrap_or(0);
-    owned.max(shared)
-}
-
 pub(crate) fn register_optional_host_function(
     app: &mut WasmApplication,
     module_index: u32,
@@ -169,6 +155,20 @@ pub(crate) fn write_guest_memory(
         .lock()
         .map_err(|_lock_err| WasmError::Runtime("guest memory lock poisoned".to_string()))?
         .write(ptr, bytes)
+}
+
+/// Returns the highest address the guest can access through owned pages or a
+/// live shared range. This is an upper bound used before allocation; the
+/// memory backend still performs the exact per-range check.
+fn guest_memory_limit(memory: &wasmtiny::runtime::Memory) -> usize {
+    let owned = memory.len_bytes();
+    let shared = memory
+        .shared_ranges()
+        .iter()
+        .map(|range| range.page_offset as usize * WASM_PAGE_SIZE as usize + range.len as usize)
+        .max()
+        .unwrap_or(0);
+    owned.max(shared)
 }
 
 /// Grows the guest's linear memory, copies `bytes` into it, and returns the

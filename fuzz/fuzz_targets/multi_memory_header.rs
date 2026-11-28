@@ -7,7 +7,10 @@
 //! declared count or creating sub-mappings.
 
 use libfuzzer_sys::fuzz_target;
-use selium_memory::{MultiMemoryHeader, RegionMapping};
+use selium_memory::{
+    MultiMemoryHeader,
+    RegionMapping,
+};
 
 const MAX_HEADER_BYTES: usize = 4096;
 

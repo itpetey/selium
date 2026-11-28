@@ -9,32 +9,6 @@ use selium_wire::{
 
 type Table = LiveTable<String, u64, ShmTransport>;
 
-fn publisher(
-    channel: &Channel,
-) -> Publisher<selium_wire::LiveTableMessage<String, u64>, ShmTransport> {
-    Publisher::new(FramedWrite::new(
-        ShmTransport::new(channel, channel).expect("publisher transport"),
-    ))
-}
-
-fn subscriber(
-    channel: &Channel,
-) -> Subscriber<selium_wire::LiveTableMessage<String, u64>, ShmTransport> {
-    Subscriber::new(
-        FramedRead::new(ShmTransport::new(channel, channel).expect("subscriber transport")),
-        None,
-    )
-}
-
-fn channel() -> Channel {
-    Channel::create_with_backpressure(
-        64 * 1024,
-        ChannelBackpressure::Drop,
-        ResourceKind::LiveTable,
-    )
-    .expect("channel")
-}
-
 // scenario: selium-guest/live-table-mutation-has-one-authority/competing-writers-attempt-cas
 #[test]
 fn attached_channels_compete_on_shared_identity_not_topic_strings() {
@@ -79,6 +53,15 @@ fn attached_channels_compete_on_shared_identity_not_topic_strings() {
     assert_eq!(second.get(&"key".to_string()).expect("get"), None);
 }
 
+fn channel() -> Channel {
+    Channel::create_with_backpressure(
+        64 * 1024,
+        ChannelBackpressure::Drop,
+        ResourceKind::LiveTable,
+    )
+    .expect("channel")
+}
+
 #[test]
 fn one_label_on_distinct_channels_does_not_create_a_false_conflict() {
     drop(set_region_provider(Box::new(HeapRegionProvider::new())));
@@ -97,4 +80,21 @@ fn one_label_on_distinct_channels_does_not_create_a_false_conflict() {
         subscriber(&second_channel),
     )
     .expect("the same diagnostic label on another ring is independent");
+}
+
+fn publisher(
+    channel: &Channel,
+) -> Publisher<selium_wire::LiveTableMessage<String, u64>, ShmTransport> {
+    Publisher::new(FramedWrite::new(
+        ShmTransport::new(channel, channel).expect("publisher transport"),
+    ))
+}
+
+fn subscriber(
+    channel: &Channel,
+) -> Subscriber<selium_wire::LiveTableMessage<String, u64>, ShmTransport> {
+    Subscriber::new(
+        FramedRead::new(ShmTransport::new(channel, channel).expect("subscriber transport")),
+        None,
+    )
 }

@@ -101,16 +101,6 @@ pub enum QuicServeError {
     Closed,
 }
 
-impl QuicServeError {
-    /// Returns the structured ABI code when acceptance failed in the host.
-    pub fn abi_code(&self) -> Option<selium_abi::AbiErrorCode> {
-        match self {
-            Self::Accept(error) => error.abi_code(),
-            Self::Closed => None,
-        }
-    }
-}
-
 impl QuicServe {
     /// Serves a named route and registers it with discovery.
     ///
@@ -208,6 +198,16 @@ impl AsyncWrite for QuicStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl QuicServeError {
+    /// Returns the structured ABI code when acceptance failed in the host.
+    pub fn abi_code(&self) -> Option<selium_abi::AbiErrorCode> {
+        match self {
+            Self::Accept(error) => error.abi_code(),
+            Self::Closed => None,
+        }
     }
 }
 

@@ -67,6 +67,7 @@ fn class_only_network_grant_retains_allow_all_endpoints() {
 fn empty_module() -> Vec<u8> {
     wat::parse_str("(module (func (export \"boot\")))").expect("compile wat")
 }
+
 // scenario: guest-networking/literals-only-network-addresses/literal-connect-accepted
 
 #[test]
@@ -143,6 +144,7 @@ fn tcp_bind_rejects_hostname() {
         "hostname bind",
     );
 }
+
 // scenario: guest-networking/literals-only-network-addresses/hostname-connect-rejected
 
 #[test]

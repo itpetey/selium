@@ -590,6 +590,15 @@ fn material_from(cert: &Certificate, key: &KeyPair) -> KeyMaterial {
     }
 }
 
+/// Reads a certificate, returning `None` when it is absent.
+fn read_certificate(path: &Path) -> Result<Option<Vec<u8>>, KeyringError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Reads a certificate/key pair, returning `None` when either half is absent.
 fn read_material(cert: &Path, key: &Path) -> Result<Option<KeyMaterial>, KeyringError> {
     match (std::fs::read(cert), std::fs::read(key)) {
@@ -609,15 +618,6 @@ fn read_material(cert: &Path, key: &Path) -> Result<Option<KeyMaterial>, Keyring
             )))
         }
         (Err(error), _) | (_, Err(error)) => Err(error.into()),
-    }
-}
-
-/// Reads a certificate, returning `None` when it is absent.
-fn read_certificate(path: &Path) -> Result<Option<Vec<u8>>, KeyringError> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
     }
 }
 

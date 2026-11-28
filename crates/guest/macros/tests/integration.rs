@@ -32,6 +32,7 @@ fn descriptors_build_from_macro_metadata() {
 
     assert_eq!(descriptor.entrypoint, "demo_entrypoint");
 }
+
 // scenario: selium-guest-macros/guest-entrypoint-macro/macro-generated-entrypoint-glue
 // scenario: selium-guest-macros/backward-compatible-entrypoint-return-types/existing-void-entrypoint-unchanged
 // scenario: selium-guest-macros/generated-pattern-metadata/messaging-interface-metadata-emitted

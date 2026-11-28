@@ -29,15 +29,17 @@ use sha2::{Digest, Sha256};
 const ACCOUNTANT_ROUTE: &str = "sel:///accountant";
 /// The served control-plane route.
 const CONTROL_ROUTE: &str = "sel:///control";
+const GRANT_FINGERPRINT: [u8; 32] = [0xAA; 32];
 /// The served identity route.
 const IDENTITY_ROUTE: &str = "sel:///identity";
 const LEAF_MANIFEST: &str = "acme-leaf";
-const GRANT_FINGERPRINT: [u8; 32] = [0xAA; 32];
 /// Manifest the post-restart leaf is published under.
 const LEAF_MANIFEST_AFTER_RESTART: &str = "acme-leaf-after-restart";
 /// Entry mode: upload a module and record a deployment through the control
 /// plane, then log the outcome for the host-side test.
 pub const MODE_DEPLOY: u64 = 3;
+/// Entry mode: deploy a distinct replica count for interruption testing.
+pub const MODE_DEPLOY_NINE: u64 = 9;
 /// Entry mode: issue a further user leaf for an already-onboarded tenant,
 /// proving the tenant CA recorded before a restart still signs leaves after it.
 pub const MODE_ISSUE: u64 = 2;
@@ -45,24 +47,22 @@ pub const MODE_ISSUE: u64 = 2;
 pub const MODE_ONBOARD: u64 = 0;
 /// Entry mode: revoke the tenant (removes its anchor, deletes its CA key).
 pub const MODE_REVOKE: u64 = 1;
+/// Entry mode: rotate the already-onboarded tenant's CA.
+pub const MODE_ROTATE: u64 = 13;
+/// Entry modes: record the pointer-supplied domain under acme or beta.
+pub const MODE_SET_DOMAIN_ACME: u64 = 6;
+pub const MODE_SET_DOMAIN_BETA: u64 = 7;
+/// Entry modes: replace and verify a principal's opaque baseline grant bytes.
+pub const MODE_SET_GRANTS_ONE: u64 = 10;
+pub const MODE_SET_GRANTS_TWO: u64 = 11;
 /// Entry mode: author a process-count ceiling through the accountant's control
 /// surface, so the durable ledger carries a policy record a restart must
 /// replay and re-author.
 pub const MODE_SET_QUOTA: u64 = 5;
-/// Entry modes: record the pointer-supplied domain under acme or beta.
-pub const MODE_SET_DOMAIN_ACME: u64 = 6;
-pub const MODE_SET_DOMAIN_BETA: u64 = 7;
-/// Entry mode: deploy a distinct replica count for interruption testing.
-pub const MODE_DEPLOY_NINE: u64 = 9;
-/// Entry modes: replace and verify a principal's opaque baseline grant bytes.
-pub const MODE_SET_GRANTS_ONE: u64 = 10;
-pub const MODE_SET_GRANTS_TWO: u64 = 11;
-pub const MODE_VERIFY_GRANTS: u64 = 12;
-/// Entry mode: rotate the already-onboarded tenant's CA.
-pub const MODE_ROTATE: u64 = 13;
 /// Entry mode: read a workload's recorded deployment back through the control
 /// plane and log it, so a restart's survival is observable host-side.
 pub const MODE_VERIFY_DEPLOYMENT: u64 = 4;
+pub const MODE_VERIFY_GRANTS: u64 = 12;
 /// Module bytes the deploy leg uploads.
 const MODULE_BYTES: &[u8] = b"selium power-cycle module";
 /// Module the deploy leg uploads.
@@ -123,6 +123,25 @@ async fn control_client(
     rpc::connect::<ControlRequest, ControlResponse, _>(sender, 4096, 4096)
         .await
         .with_context(|| "identity-onboard: control rpc connect failed")
+}
+
+/// Records a deployment with a distinct replica count so a failed replacement
+/// cannot be mistaken for the previously acknowledged deployment on replay.
+async fn deploy_nine(ctx: &mut Context) -> anyhow::Result<()> {
+    let mut client = control_client(ctx).await?;
+    let response = client
+        .request(ControlRequest::Deploy {
+            workload_id: WORKLOAD_ID.to_string(),
+            replicas: 9,
+            module: "interrupted/module".to_string(),
+        })
+        .await
+        .with_context(|| "identity-onboard: interrupted deploy failed")?;
+    let ControlResponse::Accepted { replicas: 9, .. } = response else {
+        bail!("identity-onboard: unexpected interrupted deploy response: {response:?}");
+    };
+    info!("power-cycle: deployed {WORKLOAD_ID} replicas=9 module=interrupted/module");
+    Ok(())
 }
 
 /// Resolves the identity guest's serving route and connects to its tiered
@@ -252,6 +271,22 @@ async fn onboard_acme(
     Ok(())
 }
 
+/// Rotates the already-onboarded tenant through the real identity RPC.
+async fn rotate_acme(ctx: &mut Context) -> anyhow::Result<()> {
+    let mut client = identity_client(ctx).await?;
+    let response = client
+        .request(IdentityRequest::RotateTenantCa {
+            tenant: TENANT.to_string(),
+        })
+        .await
+        .with_context(|| "identity-onboard: rotate tenant CA failed")?;
+    let IdentityResponse::Rotated { .. } = response else {
+        bail!("identity-onboard: unexpected rotate response: {response:?}");
+    };
+    info!("identity-onboard: {TENANT} tenant CA rotated");
+    Ok(())
+}
+
 /// Runs one operator leg. Only the identity-facing legs connect to the identity
 /// guest; deploy, verify, and quota talk to the control plane and accountant, so
 /// they must not depend on identity being resolvable.
@@ -301,62 +336,6 @@ async fn run_mode(ctx: &mut Context, spki: (u64, u64), mode: u64) -> anyhow::Res
     Ok(())
 }
 
-/// Rotates the already-onboarded tenant through the real identity RPC.
-async fn rotate_acme(ctx: &mut Context) -> anyhow::Result<()> {
-    let mut client = identity_client(ctx).await?;
-    let response = client
-        .request(IdentityRequest::RotateTenantCa {
-            tenant: TENANT.to_string(),
-        })
-        .await
-        .with_context(|| "identity-onboard: rotate tenant CA failed")?;
-    let IdentityResponse::Rotated { .. } = response else {
-        bail!("identity-onboard: unexpected rotate response: {response:?}");
-    };
-    info!("identity-onboard: {TENANT} tenant CA rotated");
-    Ok(())
-}
-
-/// Replaces the test principal's baseline grant bytes through identity.
-async fn set_grants(ctx: &mut Context, value: u8) -> anyhow::Result<()> {
-    let mut client = identity_client(ctx).await?;
-    let response = client
-        .request(IdentityRequest::SetPrincipalGrants {
-            tenant: TENANT.to_string(),
-            fingerprint: GRANT_FINGERPRINT.to_vec(),
-            grants: vec![value],
-        })
-        .await
-        .with_context(|| "identity-onboard: set grants failed")?;
-    let IdentityResponse::PrincipalRecorded { .. } = response else {
-        bail!("identity-onboard: unexpected grants response: {response:?}");
-    };
-    info!("identity-onboard: principal grants [{value}] recorded");
-    Ok(())
-}
-
-/// Reads the identity-published grant table after a component restart.
-async fn verify_grants(ctx: &mut Context) -> anyhow::Result<()> {
-    let target = ctx
-        .resolve_ready("sel:///identity-grants", ROUTE_READY_BOUND)
-        .await
-        .with_context(|| "identity-onboard: grant table resolve failed")?;
-    let channel = Channel::attach(target.resource_id)
-        .with_context(|| "identity-onboard: grant table attach failed")?;
-    let transport = ShmTransport::new_replay(&channel, &channel)
-        .with_context(|| "identity-onboard: grant table transport failed")?;
-    let subscriber = Subscriber::new(FramedRead::new(transport), None);
-    let view: LiveTableView<Vec<u8>, Vec<u8>, ShmTransport> = LiveTableView::new(subscriber)
-        .with_context(|| "identity-onboard: grant table view failed")?;
-    view.sync()
-        .with_context(|| "identity-onboard: grant table sync failed")?;
-    let grants = view
-        .get(&GRANT_FINGERPRINT.to_vec())
-        .with_context(|| "identity-onboard: grant table read failed")?;
-    info!("identity-onboard: principal grants {grants:?}");
-    Ok(())
-}
-
 /// Records a pointer-supplied domain through the identity request surface.
 async fn set_domain(ctx: &mut Context, domain: (u64, u64), tenant: &str) -> anyhow::Result<()> {
     // SAFETY: the runtime wrote the domain into this guest's linear memory for
@@ -379,22 +358,21 @@ async fn set_domain(ctx: &mut Context, domain: (u64, u64), tenant: &str) -> anyh
     Ok(())
 }
 
-/// Records a deployment with a distinct replica count so a failed replacement
-/// cannot be mistaken for the previously acknowledged deployment on replay.
-async fn deploy_nine(ctx: &mut Context) -> anyhow::Result<()> {
-    let mut client = control_client(ctx).await?;
+/// Replaces the test principal's baseline grant bytes through identity.
+async fn set_grants(ctx: &mut Context, value: u8) -> anyhow::Result<()> {
+    let mut client = identity_client(ctx).await?;
     let response = client
-        .request(ControlRequest::Deploy {
-            workload_id: WORKLOAD_ID.to_string(),
-            replicas: 9,
-            module: "interrupted/module".to_string(),
+        .request(IdentityRequest::SetPrincipalGrants {
+            tenant: TENANT.to_string(),
+            fingerprint: GRANT_FINGERPRINT.to_vec(),
+            grants: vec![value],
         })
         .await
-        .with_context(|| "identity-onboard: interrupted deploy failed")?;
-    let ControlResponse::Accepted { replicas: 9, .. } = response else {
-        bail!("identity-onboard: unexpected interrupted deploy response: {response:?}");
+        .with_context(|| "identity-onboard: set grants failed")?;
+    let IdentityResponse::PrincipalRecorded { .. } = response else {
+        bail!("identity-onboard: unexpected grants response: {response:?}");
     };
-    info!("power-cycle: deployed {WORKLOAD_ID} replicas=9 module=interrupted/module");
+    info!("identity-onboard: principal grants [{value}] recorded");
     Ok(())
 }
 
@@ -489,5 +467,27 @@ async fn verify_deployment(ctx: &mut Context) -> anyhow::Result<()> {
         ),
         None => info!("power-cycle: deployment {WORKLOAD_ID} absent"),
     }
+    Ok(())
+}
+
+/// Reads the identity-published grant table after a component restart.
+async fn verify_grants(ctx: &mut Context) -> anyhow::Result<()> {
+    let target = ctx
+        .resolve_ready("sel:///identity-grants", ROUTE_READY_BOUND)
+        .await
+        .with_context(|| "identity-onboard: grant table resolve failed")?;
+    let channel = Channel::attach(target.resource_id)
+        .with_context(|| "identity-onboard: grant table attach failed")?;
+    let transport = ShmTransport::new_replay(&channel, &channel)
+        .with_context(|| "identity-onboard: grant table transport failed")?;
+    let subscriber = Subscriber::new(FramedRead::new(transport), None);
+    let view: LiveTableView<Vec<u8>, Vec<u8>, ShmTransport> = LiveTableView::new(subscriber)
+        .with_context(|| "identity-onboard: grant table view failed")?;
+    view.sync()
+        .with_context(|| "identity-onboard: grant table sync failed")?;
+    let grants = view
+        .get(&GRANT_FINGERPRINT.to_vec())
+        .with_context(|| "identity-onboard: grant table read failed")?;
+    info!("identity-onboard: principal grants {grants:?}");
     Ok(())
 }
