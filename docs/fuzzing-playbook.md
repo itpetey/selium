@@ -49,7 +49,7 @@ The nightly job uploads two artifacts per target:
 | `fuzz-artifacts-<target>-<run>-<attempt>` | Crash, timeout, and OOM reproducers | 30 days |
 | `fuzz-corpus-<target>-<run>-<attempt>` | The minimised working corpus, or the unminimised one if the job failed before minimisation | 14 days |
 
-Target names use underscores: `module_probing`, not `module-probing`. If
+Target names use underscores: `frame_codec`, not `frame-codec`. If
 `gh` reports a 404, it is probably looking at the wrong remote; add
 `--repo <owner>/<repo>`.
 
@@ -74,7 +74,7 @@ gh run download <run-id> --repo <owner>/<repo> \
 ```
 
 The artifact extracts the files directly, for example
-`/tmp/fuzz-nightly/fuzz-artifacts-module_probing-<run>-1/crash-<hash>`.
+`/tmp/fuzz-nightly/fuzz-artifacts-frame_codec-<run>-1/crash-<hash>`.
 
 If you are unsure which artifact you need, download everything with
 `gh run download <run-id> --repo <owner>/<repo> -D /tmp/fuzz-nightly`.
@@ -128,10 +128,17 @@ typical.
 Read the local stack trace. Decide which code owns the defect:
 
 - **`selium`**: a workspace crate mis-handles the input.
-- **`wasmtiny`**: the pinned engine dependency does. The workspace keeps a
-  sibling checkout at `../wasmtiny`; make the minimal, spec-driven fix there.
-  To build against it locally, uncomment the `path` entries in the root
-  `Cargo.toml` as `AGENTS.md` describes; restore the git pin before merging.
+- **`wasmtiny`**: the pinned engine dependency does. The engine owns wasm
+  parsing, instantiation, interpretation, AOT artifact handling, and the
+  shared-region API, and it carries its own coverage-guided `fuzz/` workspace
+  for exactly those surfaces. Reproduce there (`../wasmtiny/fuzz`,
+  `scripts/fuzz-smoke.sh`, workflow `fuzz-nightly.yml`), fix and seed the
+  engine in the engine repository, then bump Selium's pin. Do not add an
+  engine target here: Selium's lane keeps only Selium-owned parsers and
+  codecs. The workspace keeps a sibling checkout at `../wasmtiny`; make the
+  minimal, spec-driven fix there. To build against it locally, uncomment the
+  `path` entries in the root `Cargo.toml` as `AGENTS.md` describes; restore
+  the git pin before merging.
 - **The fuzz target itself**: the harness unwraps, asserts, or allocates
   without checking. Fix the harness rather than weakening the target.
 
@@ -155,14 +162,14 @@ Fix the cause in the owning repository and add a test that would have caught
 it: the minimised input, an equivalent WAT fixture, or a focused unit test with
 the oversized value. Run that repository's test suite.
 
-If the fix is in `wasmtiny`, push it, then update every pin in `selium`:
+If the fix is in `wasmtiny`, push it there with its own regression seed in
+`fuzz/seeds/`, then update Selium's pin:
 
 - `Cargo.toml` (`[workspace.dependencies]` and `[patch.crates-io]`);
-- `fuzz/Cargo.toml` (the fuzz workspace has its own dependency list);
-- the root and `fuzz/` lockfiles.
+- the root `Cargo.lock`.
 
-Forgetting the fuzz workspace is a common way to leave CI and the nightly lane
-on the old engine.
+Selium's `fuzz/` workspace no longer depends on the engine, so it has no pin
+to move.
 
 ### Step 6 — Verify locally, then add the regression seed
 
@@ -258,7 +265,8 @@ seeds by hand.
 
 ## 5. Worked example: the module-probing table OOM
 
-A nightly `module_probing` run produced a 43-byte input and:
+A nightly engine run — now `load_and_instantiate` in `wasmtiny`'s fuzz
+workspace, formerly `module_probing` here — produced a 43-byte input and:
 
 ```
 AddressSanitizer: out of memory: allocator is trying to allocate 0x6fffffff0 bytes
@@ -278,18 +286,18 @@ entry declares a minimum of `0x6FFFFFFF` elements. In `wasmtiny`:
 
 That contradicts the loader specification, which requires a huge table minimum
 to be rejected rather than allocated. The fix belongs in `wasmtiny` (cap the
-legacy branch and validate it), followed by a pin bump, a replay of the
-minimised input, and a named seed such as
-`fuzz/seeds/module_probing/table_min_overflow.wasm`.
+legacy branch and validate it), with the regression seed committed to
+`wasmtiny/fuzz/seeds/load_and_instantiate/table_min_overflow.wasm`, followed
+by a replay of the minimised input and a Selium pin bump.
 
 The working order is therefore:
 
-1. crash artifact → reproduce → `tmin`;
-2. `wasmtiny` fix + regression test;
-3. pin bump in both `Cargo.toml` files and both lockfiles;
-4. replay passes → named seed → smoke lane;
-5. push and confirm CI;
-6. then download the corpus and `cmin` for a seed refresh.
+1. crash artifact → reproduce → `tmin` (in the owning repository's workspace);
+2. `wasmtiny` fix + regression test + named seed;
+3. pin bump in Selium's `Cargo.toml` and `Cargo.lock`;
+4. replay passes → Selium smoke lane;
+5. push and confirm CI in both repositories;
+6. then download the engine corpus and `cmin` for a seed refresh.
 
 ## 6. Checklist
 
@@ -298,7 +306,7 @@ The working order is therefore:
 - [ ] Minimised the input with `tmin`, keeping the original.
 - [ ] Identified the owning repository and root cause.
 - [ ] Fixed the cause (not the fuzzer limits) and added a regression test.
-- [ ] Updated every dependency pin and both lockfiles if the engine changed.
+- [ ] Updated Selium's engine pin and root lockfile if the engine changed.
 - [ ] Replayed the minimised input successfully.
 - [ ] Added it as a named seed and ran `scripts/fuzz-smoke.sh`.
 - [ ] Pushed and confirmed the smoke and gate jobs.

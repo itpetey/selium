@@ -159,13 +159,21 @@ impl MappingBackend for KernelBackend {
             // bytes, so `base + effective_offset` is a valid 4-byte slot for
             // the duration of the wait.
             let word = unsafe { base.add(effective_offset as usize) };
-            // SAFETY: as above; additionally the word is 4-byte aligned
-            // (generation words sit 4-aligned within the ring header).
-            let woken = unsafe { crate::os_wait_word::wait(word, expected, timeout_ms) };
-            return if woken {
-                Ok(())
+            let timeout = if timeout_ms == u64::MAX {
+                Duration::MAX
             } else {
-                Err(MemoryError::Other("wait32 timed out".to_string()))
+                Duration::from_millis(timeout_ms)
+            };
+            // SAFETY: `word` is the valid, aligned 4-byte slot established
+            // above and stays in live shared memory for the duration of the
+            // wait.
+            let outcome = unsafe { wasmtiny::runtime::os_wake::wait(word, expected, timeout) };
+            return match outcome {
+                wasmtiny::runtime::os_wake::WaitOutcome::TimedOut => {
+                    Err(MemoryError::Other("wait32 timed out".to_string()))
+                }
+                wasmtiny::runtime::os_wake::WaitOutcome::Woken
+                | wasmtiny::runtime::os_wake::WaitOutcome::Recheck => Ok(()),
             };
         }
 

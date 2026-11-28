@@ -21,7 +21,6 @@ mod kernel;
 mod memory;
 mod network;
 mod network_runtime;
-mod os_wait_word;
 mod poller;
 mod process;
 mod quota;

@@ -58,7 +58,7 @@ fi
 
 ARTIFACT_DIR="$(basename "$(dirname "$CRASH")")"
 TARGET=""
-for candidate in hostcall_envelope multi_memory_header frame_codec module_probing; do
+for candidate in hostcall_envelope multi_memory_header frame_codec; do
   case "$ARTIFACT_DIR" in
     fuzz-artifacts-"$candidate"-*) TARGET="$candidate" ;;
   esac

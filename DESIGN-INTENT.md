@@ -47,12 +47,18 @@ evidence.
    kill. This requirement is the sole reason wasmtiny exists; commodity
    engines cannot attach memory to a running instance.
 
-4. **wasmtiny is fenced.**
-   The engine's scope is: the smallest runtime that executes
-   `wasm32-unknown-unknown` modules against `selium-abi`, plus append-only
-   multi-memory attach. No JIT/AOT ambitions, no WASI, no snapshotting
-   (restart-based recovery, like Kubernetes). It is scaffolding for the
-   platform, not a product.
+4. **wasmtiny is the engine, and the boundary is explicit.**
+   wasmtiny owns wasm binary parsing and validation, the fact-only module
+   probe, concurrent execution of one instance (including the generic AOT
+   worker pool), host wait/wake primitives, and coverage-guided fuzzing of
+   those surfaces. It ships AOT by default (cranelift-backed `.aot`
+   artifacts) with a feature-gated interpreter kept as the reference oracle.
+   It has no WASI and no snapshotting (restart-based recovery, like
+   Kubernetes). Selium keeps policy: ABI negotiation, worker counts, stop
+   delivery, process reaping, activity logging, tenant budgets, and
+   Selium-owned wire formats. `scripts/check-engine-boundary.sh` fails the
+   gate when a wasm parser or platform wait-word syscall is reintroduced
+   downstream.
 
 5. **Dumb host, smart guest.**
    The host provides primitives (memory, signalling, storage, time,
@@ -71,11 +77,30 @@ evidence.
    capability cannot be enforced honestly, it is rejected loudly at grant
    time — never accepted and then silently denied at use time.
 
+## Engine/host boundary
+
+| Concern | Owner |
+| --- | --- |
+| Wasm binary parsing, validation, section/opcode facts (`wasmtiny::probe`) | wasmtiny |
+| Concurrent execution of one instance; AOT worker-pool mechanics (`aot::WorkerPool`) | wasmtiny |
+| Host wait/wake primitives on shared mappings (`runtime::os_wake`) | wasmtiny |
+| AOT compiler, artifact format, and artifact verification | wasmtiny |
+| Coverage-guided fuzzing of engine surfaces and its seed corpus | wasmtiny |
+| Guest ABI, hostcalls, capability enforcement | Selium |
+| Worker count, stop signal, fault presentation, process reaping, activity events | Selium |
+| Ring protocol, frame codec, shared-region layout, multi-memory header | Selium |
+| Process lifecycle, metering windows, tenant budgets, system-guest bootstrap | Selium |
+
+Downstream reimplementation is a gate failure, not a review preference:
+`scripts/check-engine-boundary.sh` rejects wasm magic, a local LEB128 reader, a
+section scanner, or `futex`/`WaitOnAddress`/`_umtx_op`/`__ulock_*` outside an
+explicit test-fixture allowlist.
+
 ## Rejected alternatives (do not propose these again)
 
 | Assumption | Why it is rejected | Do instead |
 | --- | --- | --- |
-| "Use wasmtime" | Cannot attach shared memory to a running instance; hot-swap is non-negotiable (point 3). | wasmtiny, fenced (point 4). |
+| "Use wasmtime" | Cannot attach shared memory to a running instance; hot-swap is non-negotiable (point 3). | wasmtiny (point 4). |
 | "Use WASI" | POSIX-shaped, least-common-denominator, slow-moving; the anti-goal of this project (point 2). | `selium-abi` + `selium-guest` SDK. |
 | "Guests as native processes/dylibs" | Backs the SDK into host-only corners; multi-tenant isolation dies; the WASM boundary is the point (point 1). | Native execution as a test harness only. |
 | "Standardise on tokio/std net" | WASM-incompatible; would make the WASM guest a second-class citizen forever. | Channel overlays + the guest reactor. |

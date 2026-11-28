@@ -9,17 +9,23 @@
 //! shared wake word — the host never drives the reactor as a unit — and a
 //! faulted worker stops the pool and reaps the process (see the
 //! `guest-worker-pool` spec).
+//!
+//! The generic pool mechanics (spawn, per-worker argument, trap-site capture,
+//! monitor/join, retrying stop delivery, detach-on-wedge) live in the engine's
+//! [`wasmtiny::aot::WorkerPool`]. This module keeps only Selium policy: the
+//! stop signal (ABI stop word plus wake-word notify), the worker count, the
+//! completion policy (log drainage and reaping), and the activity events.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tracing::debug;
 use wasmtiny::{
-    RegionProt, SharedRegionId, WasmError, WasmValue,
-    aot::{AotInstance, AotLoader, AotStore},
+    RegionProt, SharedRegionId, WasmValue,
+    aot::{
+        AotInstance, AotLoader, AotStore, PoolReport, StopOutcome, StopSignal, WorkerFault,
+        WorkerPool, WorkerPoolConfig,
+    },
     runtime::TrapCode,
 };
 use wasmtiny_aotc::{CompilerConfig, compile_artifact};
@@ -30,7 +36,7 @@ use crate::{
     error::map_wasm_error,
     mailbox::GuestMailbox,
     module_probe::WORKER_ENTRY_EXPORT,
-    runtime::Runtime,
+    runtime::{Runtime, WeakRuntime},
     wasm::{decode_wasm_arguments, encode_wasm_value},
 };
 
@@ -45,17 +51,8 @@ pub(crate) struct MultithreadedGuest {
     instance: Arc<AotInstance>,
     /// Function index of the `__selium_guest_worker` export.
     worker_func: u32,
-    /// Set once teardown has been claimed, so the worker monitor and the
-    /// runtime's stop path never double-reap.
-    stopped: Arc<AtomicBool>,
-    /// First worker fault message, if any worker trapped.
-    fault: Arc<Mutex<Option<String>>>,
-    /// Set once the monitor has finished joining the workers, so the runtime's
-    /// stop path never joins the monitor from inside the monitor's own reap.
-    monitor_done: Arc<AtomicBool>,
-    /// The monitor thread: joins the workers and reaps the process when they
-    /// finish (guest exit, trap, or runtime stop).
-    monitor: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The engine worker pool, created once the worker count is known.
+    pool: Mutex<Option<WorkerPool>>,
     /// Worker count this guest was provisioned with.
     pub(crate) worker_count: usize,
 }
@@ -85,10 +82,7 @@ impl MultithreadedGuest {
         Ok(Self {
             instance: Arc::new(instance),
             worker_func,
-            stopped: Arc::new(AtomicBool::new(false)),
-            fault: Arc::new(Mutex::new(None)),
-            monitor_done: Arc::new(AtomicBool::new(false)),
-            monitor: Mutex::new(None),
+            pool: Mutex::new(None),
             worker_count: 0,
         })
     }
@@ -158,9 +152,9 @@ impl MultithreadedGuest {
         self.instance.set_execution_budget(budget)
     }
 
-    /// Provisions `count` dedicated OS worker threads, each entering the
-    /// worker export over the shared instance, plus a monitor that reaps the
-    /// process when the pool finishes.
+    /// Provisions `count` dedicated OS worker threads through the engine pool,
+    /// each entering the worker export with its worker id, plus the engine
+    /// monitor that reports completion to [`finish_pool`].
     pub(crate) fn start_workers(
         &mut self,
         runtime: Runtime,
@@ -169,201 +163,77 @@ impl MultithreadedGuest {
     ) -> Result<()> {
         let runtime = runtime.background_handle();
         self.worker_count = count;
-        let worker_func = self.worker_func;
-        let mut workers = Vec::with_capacity(count);
-        for worker_id in 0..count as u32 {
-            let instance = Arc::clone(&self.instance);
-            let fault = Arc::clone(&self.fault);
-            let worker_runtime = runtime.clone();
-            let spawned = std::thread::Builder::new()
-                .name(format!("selium-guest-worker-{process_id}-{worker_id}"))
-                .spawn(move || {
-                    let result =
-                        instance.invoke_shared(worker_func, &[WasmValue::I32(worker_id as i32)]);
-                    if let Err(error) = result {
-                        // A faulted worker: stop the remaining workers via
-                        // the ABI stop word + notify, and record the fault
-                        // for the monitor's reap. Each notify wakes exactly
-                        // one parked worker, so deliver one per worker (the
-                        // `set_stop` bump makes a worker that has not parked
-                        // yet return from its wait immediately, so no
-                        // delivery is lost).
-                        if let Some(runtime) = worker_runtime.upgrade()
-                            && let Some(mailbox) = runtime.mailbox(process_id)
-                        {
-                            for _ in 0..count {
-                                signal_stop_once(&mailbox, process_id);
-                                std::thread::sleep(std::time::Duration::from_millis(1));
-                            }
-                        }
-                        // Record where the trap fired: the engine maps the
-                        // faulting PC to its wasm function index and code
-                        // offset, which is the only in-guest location
-                        // information available once the worker has faulted.
-                        // Budget exhaustion is a distinct first-class outcome:
-                        // the engine reports it and the runtime owns the reap,
-                        // so surface it rather than a raw trap site.
-                        let detail = match &error {
-                            WasmError::Trap(TrapCode::ExecutionBudgetExceeded) => {
-                                "exhausted its CPU instruction budget".to_string()
-                            }
-                            _ => match instance.last_trap_site() {
-                                Some((func, offset, _code)) => {
-                                    format!("{error} at wasm function {func}+{offset}")
-                                }
-                                None => error.to_string(),
-                            },
-                        };
-                        let mut slot = fault.lock();
-                        if slot.is_none() {
-                            *slot = Some(detail);
-                        }
-                    }
-                })
-                .map_err(|error| Error::Host(format!("worker thread spawn failed: {error}")));
-            match spawned {
-                Ok(handle) => workers.push(handle),
-                Err(error) => {
-                    // Partial spawn: signal the workers already started so they
-                    // observe the stop and return rather than parking forever on
-                    // an instance whose pool was never completed (their stop
-                    // path would otherwise never fire, since the runtime's stop
-                    // only reaches a fully-registered pool). Then fail the spawn.
-                    if let Some(runtime) = runtime.upgrade() {
-                        signal_stop(&runtime, process_id);
-                    }
-                    return Err(Error::Host(format!("worker thread spawn failed: {error}")));
-                }
-            }
-        }
-        let monitor_runtime = runtime.clone();
-        let stopped = Arc::clone(&self.stopped);
-        let fault = Arc::clone(&self.fault);
-        let monitor_done = Arc::clone(&self.monitor_done);
-        let monitor = std::thread::Builder::new()
-            .name(format!("selium-guest-monitor-{process_id}"))
-            .spawn(move || {
-                for worker in workers {
-                    if let Err(panic) = worker.join() {
-                        // A worker's closure folds every trap into `fault`; a
-                        // `join` error means the thread itself panicked before
-                        // doing so, so record it to keep the reap classified as
-                        // a fault rather than a clean exit.
-                        let detail = panic
-                            .downcast_ref::<&str>()
-                            .map(|message| (*message).to_string())
-                            .or_else(|| panic.downcast_ref::<String>().cloned())
-                            .unwrap_or_else(|| "worker thread panicked".to_string());
-                        let mut slot = fault.lock();
-                        if slot.is_none() {
-                            *slot = Some(detail);
-                        }
-                    }
-                }
-                // Announce completion BEFORE the reap so the monitor's own
-                // cleanup never joins the monitor thread from itself.
-                monitor_done.store(true, Ordering::SeqCst);
-                if let Some(runtime) = monitor_runtime.upgrade() {
-                    monitor_finished(&runtime, process_id, stopped, fault);
-                }
-            })
-            .map_err(|error| Error::Host(format!("worker monitor spawn failed: {error}")));
-        let monitor = match monitor {
-            Ok(monitor) => monitor,
-            Err(error) => {
-                // The monitor could not start, so nothing will ever join the
-                // workers: signal the stop so they return instead of parking
-                // forever, then fail the spawn.
-                if let Some(runtime) = runtime.upgrade() {
-                    signal_stop(&runtime, process_id);
-                }
-                return Err(error);
-            }
-        };
-        *self.monitor.lock() = Some(monitor);
+
+        let stop = Arc::new(SeliumStopSignal {
+            runtime: runtime.clone(),
+            process_id,
+        });
+        let mut pool = WorkerPool::new(
+            Arc::clone(&self.instance),
+            self.worker_func,
+            WorkerPoolConfig {
+                worker_count: count,
+                stop_budget: STOP_BUDGET,
+            },
+            stop,
+            |worker_id| vec![WasmValue::I32(worker_id as i32)],
+            move |report| finish_pool(process_id, runtime.clone(), report),
+        );
+        pool.start()
+            .map_err(|error| Error::Host(format!("worker pool start failed: {error}")))?;
+        *self.pool.lock() = Some(pool);
         Ok(())
     }
 
     /// Signals the workers to return (ABI stop word + wake-word notify) and
-    /// reaps the pool. Idempotent with the monitor's own reap: whoever claims
-    /// `stopped` first handles teardown, the other skips it.
-    ///
-    /// The stop signal is re-delivered on a short cadence until the monitor
-    /// reports every worker joined: each notify releases exactly one parked
-    /// worker, so an N-worker pool needs N deliveries, or the still-parked
-    /// workers would sleep through the stop. The `set_stop` wake-word bump
-    /// covers a worker that has not parked yet (its `wait32` returns
-    /// immediately on the value mismatch), and the parked-worker timeout is a
-    /// liveness backstop.
+    /// reaps the pool. Idempotent with the monitor's own reap: the pool claims
+    /// the stop, and the completion callback sees `stopped` and leaves
+    /// teardown to the runtime.
     ///
     /// If the pool does not join within [`STOP_BUDGET`], a worker is wedged —
     /// it trapped inside a critical section (leaving a lock held), or is
     /// blocked on a lock a faulted worker held, so it can never observe the
-    /// stop. Joining would block teardown forever, so the wedge is recorded
-    /// and the monitor is detached without joining: the caller's teardown
-    /// reclaims the process anyway (Per-Worker Fault Isolation). The wedged
-    /// threads hold an `Arc` to the shared instance (and its linear memory),
-    /// so they leak bounded resources and cannot corrupt the reclaimed
-    /// process.
+    /// stop. The engine detaches instead of joining, and this method records
+    /// the wedge so the caller's teardown reclaims the process (Per-Worker
+    /// Fault Isolation). The wedged threads hold an `Arc` to the shared
+    /// instance (and its linear memory), so they leak bounded resources and
+    /// cannot corrupt the reclaimed process.
     pub(crate) fn stop_and_join(&self, runtime: &Runtime, process_id: selium_abi::ProcessId) {
-        if !self.stopped.swap(true, Ordering::SeqCst) {
-            // Claimed teardown: signal the workers, then reap below.
-            signal_stop(runtime, process_id);
-        }
-        if let Some(monitor) = self.monitor.lock().take() {
-            if !self.monitor_done.load(Ordering::SeqCst) {
-                // Wake the pool one worker per delivery until the monitor has
-                // joined every worker (bounded by the stop budget).
-                let deadline = std::time::Instant::now() + STOP_BUDGET;
-                while !self.monitor_done.load(Ordering::SeqCst)
-                    && std::time::Instant::now() < deadline
-                {
-                    signal_stop(runtime, process_id);
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                if !self.monitor_done.load(Ordering::SeqCst) {
-                    // Wedged pool: record it and detach rather than join. The
-                    // caller (stop_process / cleanup_failed_process) reclaims
-                    // the process; the monitor's own reap is skipped because
-                    // `stopped` is already claimed.
-                    runtime
-                        .kernel
-                        .processes()
-                        .record_activity(selium_abi::ActivityEvent {
-                            kind: selium_abi::ActivityKind::ProcessExited,
-                            process_id: Some(process_id),
-                            message: format!(
-                                "multithreaded guest {process_id} worker pool wedged on stop; \
-                                 reclaimed without joining the remaining workers"
-                            ),
-                        });
-                }
-            }
-            // Drop the handle either way — never join: the monitor either
-            // finished its join loop (it is inside `monitor_finished`) or is
-            // wedged. Joining a wedged monitor would hang teardown.
-            drop(monitor);
+        let Some(pool) = self.pool.lock().take() else {
+            return;
+        };
+        if pool.stop() == StopOutcome::Wedged {
+            runtime
+                .kernel
+                .processes()
+                .record_activity(selium_abi::ActivityEvent {
+                    kind: selium_abi::ActivityKind::ProcessExited,
+                    process_id: Some(process_id),
+                    message: format!(
+                        "multithreaded guest {process_id} worker pool wedged on stop; \
+                         reclaimed without joining the remaining workers"
+                    ),
+                });
         }
     }
 }
 
-/// The monitor's reap: classify whether the pool finished by fault or normal
-/// exit and tear the process down (idempotent with the runtime's stop path).
-fn monitor_finished(
-    runtime: &Runtime,
-    process_id: selium_abi::ProcessId,
-    stopped: Arc<AtomicBool>,
-    fault: Arc<Mutex<Option<String>>>,
-) {
-    if stopped.swap(true, Ordering::SeqCst) {
-        // The runtime's stop path already claimed teardown and will reap.
+/// The pool's completion callback: classify whether the pool finished by
+/// fault or normal exit and tear the process down (idempotent with the
+/// runtime's stop path).
+fn finish_pool(process_id: selium_abi::ProcessId, runtime: WeakRuntime, report: PoolReport) {
+    if report.stopped {
+        // The runtime's stop path claimed teardown and will reap.
         return;
     }
+    let Some(runtime) = runtime.upgrade() else {
+        return;
+    };
     let guest_logs = runtime.drain_guest_log_messages(process_id);
-    let fault = fault.lock().clone();
-    let message = match &fault {
+    let message = match &report.fault {
         Some(fault) => format!(
-            "multithreaded guest {process_id} worker trapped ({fault}); recent guest logs: {guest_logs:?}"
+            "multithreaded guest {process_id} worker trapped ({}); recent guest logs: {guest_logs:?}",
+            describe_fault(fault)
         ),
         None => format!(
             "multithreaded guest {process_id} workers exited; recent guest logs: {guest_logs:?}"
@@ -378,6 +248,37 @@ fn monitor_finished(
             message,
         });
     drop(runtime.cleanup_failed_process(process_id));
+}
+
+/// Renders an engine worker fault as Selium's activity text.
+///
+/// Budget exhaustion is a distinct first-class outcome: the engine reports it
+/// and the runtime owns the reap, so surface it rather than a raw trap site.
+fn describe_fault(fault: &WorkerFault) -> String {
+    if fault.trap_code == Some(TrapCode::ExecutionBudgetExceeded) {
+        return "exhausted its CPU instruction budget".to_string();
+    }
+    match fault.trap_site {
+        Some((function, offset)) => {
+            format!("{} at wasm function {function}+{offset}", fault.message)
+        }
+        None => fault.message.clone(),
+    }
+}
+
+/// Selium's stop policy for an engine worker pool: set the ABI stop word and
+/// notify the guest wake word.
+struct SeliumStopSignal {
+    runtime: WeakRuntime,
+    process_id: selium_abi::ProcessId,
+}
+
+impl StopSignal for SeliumStopSignal {
+    fn signal(&self) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            signal_stop(&runtime, self.process_id);
+        }
+    }
 }
 
 /// Resolves structured [`SystemGuestArg`]s into the flattened `WasmValue`

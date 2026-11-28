@@ -22,9 +22,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 
 FUZZ_SECONDS="${FUZZ_SECONDS:-15}"
-FUZZ_TARGETS="${FUZZ_TARGETS:-hostcall_envelope multi_memory_header frame_codec module_probing}"
+FUZZ_TARGETS="${FUZZ_TARGETS:-hostcall_envelope multi_memory_header frame_codec}"
 WIRE_MAX_LEN=4096
-MODULE_MAX_LEN=262144
 NIGHTLY="${SELIUM_NIGHTLY_TOOLCHAIN:-nightly}"
 
 if ! command -v cargo-fuzz >/dev/null 2>&1; then
@@ -36,13 +35,10 @@ if ! rustc +"$NIGHTLY" --version >/dev/null 2>&1; then
   exit 2
 fi
 
-# Wire parsers are bounded at 4 KiB; module_probing accepts modules up to
-# 256 KiB. FUZZ_MAX_LEN overrides both for a one-off run.
+# Wire and frame parsers are bounded at 4 KiB. FUZZ_MAX_LEN overrides this
+# for a one-off run.
 default_max_len() {
-  case "$1" in
-    module_probing) echo "$MODULE_MAX_LEN" ;;
-    *) echo "$WIRE_MAX_LEN" ;;
-  esac
+  echo "$WIRE_MAX_LEN"
 }
 
 for target in $FUZZ_TARGETS; do

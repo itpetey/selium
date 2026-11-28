@@ -1489,7 +1489,6 @@ dependencies = [
 name = "selium-kernel"
 version = "1.0.0-alpha.7"
 dependencies = [
- "libc",
  "mio",
  "parking_lot 0.13.0",
  "selium-abi",
@@ -2200,7 +2199,7 @@ dependencies = [
 [[package]]
 name = "wasmtiny"
 version = "0.1.0"
-source = "git+https://github.com/seliumlabs/wasmtiny?rev=867c5b25361c225d08c342577232763f4f9aeb65#867c5b25361c225d08c342577232763f4f9aeb65"
+source = "git+https://github.com/seliumlabs/wasmtiny?rev=c9898aeacf65071e43dc05a9cfc42ad639d30fec#c9898aeacf65071e43dc05a9cfc42ad639d30fec"
 dependencies = [
  "libc",
  "log",
@@ -2212,7 +2211,7 @@ dependencies = [
 [[package]]
 name = "wasmtiny-aotc"
 version = "0.1.0"
-source = "git+https://github.com/seliumlabs/wasmtiny?rev=867c5b25361c225d08c342577232763f4f9aeb65#867c5b25361c225d08c342577232763f4f9aeb65"
+source = "git+https://github.com/seliumlabs/wasmtiny?rev=c9898aeacf65071e43dc05a9cfc42ad639d30fec#c9898aeacf65071e43dc05a9cfc42ad639d30fec"
 dependencies = [
  "cranelift-codegen",
  "cranelift-entity",

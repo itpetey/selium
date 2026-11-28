@@ -264,15 +264,18 @@ fn notify_wake_registry_conformance() {
 
 /// Stage 2 conformance: the notify/wait race on a real shared region, many
 /// iterations, with jittered park/notify interleavings. The waiter parks in
-/// the OS wait-word primitive (`atomic_wait32` with Stage 2 active) and the
-/// waker bumps the word then notifies — exactly the guest-write pattern. A
+/// the engine's wait-word primitive (`atomic_wait32` with Stage 2 active) and
+/// the waker bumps the word then notifies — exactly the guest-write pattern. A
 /// lost wake surfaces as a `wait32 timed out` error and fails the test.
 ///
-/// This is the gate for enabling `stage2-wait-words` on a platform (task
-/// 4.2/4.3 of the shared-page-fastpath change): it is compiled only when the
-/// feature is on, and skips (with a message) where Stage 2 is inactive, so
-/// CI runs it as real evidence on Linux. Any failure means the platform
-/// must stay on Stage 1 permanently.
+/// This is the gate for enabling Stage 2 (`stage2-wait-words`) on a platform:
+/// it is compiled only when the feature is on, and skips (with a message)
+/// where Stage 2 is inactive, so CI runs it as real evidence on Linux. Any
+/// failure means the platform must stay on Stage 1 permanently.
+// scenario: shared-page-fastpath/stage-2-host-wait-delegation/host-wait-uses-the-engine-primitive
+// scenario: shared-page-fastpath/optional-per-os-wait-word-primitives-stage-2/conformance-gated-enablement
+// scenario: shared-page-fastpath/stage-2-host-wait-delegation/conformance-gated-enablement
+// scenario: engine-boundary/engine-owned-host-wait-and-wake/stage-2-wait-delegates-to-the-engine
 #[test]
 #[cfg(feature = "stage2-wait-words")]
 fn stage2_notify_wait_race_conformance() {
@@ -312,7 +315,9 @@ fn stage2_notify_wait_race_conformance() {
     }
 }
 
-// scenario: shared-page-fastpath/optional-per-os-wait-word-primitives-stage-2/conformance-gated-enablement
+// scenario: shared-page-fastpath/stage-2-host-wait-delegation/platform-without-stage-2
+// scenario: shared-page-fastpath/macos-uses-stage-1/macos-never-activates-stage-2
+// scenario: engine-boundary/engine-owned-host-wait-and-wake/unsupported-platform-stays-on-stage-1
 /// Stage 2 opt-in gate: the host may wait on OS wait-words only when the
 /// engine reports `RegistryAndOsWake` (its platform wake emission is compiled
 /// in — the conformance-gated opt-in). Everywhere else — including platforms

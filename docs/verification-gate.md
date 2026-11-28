@@ -44,6 +44,7 @@ identical toolchains and utilities.
 | Wasm prerequisites | `scripts/build-all.sh` (plain guests, nightly atomics net-demo, mt-demo) |
 | Atomics shared memory | `wasm-tools print .../selium_net_demo_atomics.wasm` must declare shared memory |
 | Wasm patch guard | `scripts/check-wasm-patches.sh` |
+| Engine boundary | `scripts/check-engine-boundary.sh` (no wasm parser or platform wait-word syscall outside wasmtiny) |
 | Spec traceability | `scripts/check-traceability.sh` (adjacency-enforcing, shipped specs **plus** every unparked change's deltas; `--self-test` pins the classifier) |
 | OpenSpec and stale changes | `scripts/check-openspec.sh` (strict delta validation for every unparked active change; removed-path rejection) |
 | Stage-2 wait words | `wait_notify` conformance plus kernel/runtime suites with `stage2-wait-words` |

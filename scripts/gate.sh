@@ -13,18 +13,20 @@
 #                                       nightly atomics net-demo and mt-demo)
 #   7. the atomics module's shared-memory declaration
 #   8. scripts/check-wasm-patches.sh
-#   9. scripts/check-traceability.sh   (spec scenario -> test/waiver, including
+#   9. scripts/check-engine-boundary.sh (no wasm parser or platform wait-word
+#                                       syscall reintroduced downstream)
+#  10. scripts/check-traceability.sh   (spec scenario -> test/waiver, including
 #                                       every unparked change's delta)
-#  10. scripts/check-openspec.sh       (strict deltas, no stale paths)
-#  11. scripts/publish.sh --self-test + scripts/smoke-artifact.sh (release tooling)
-#  12. stage-2 wait-word conformance    (Linux only; the module is cfg'd away
+#  11. scripts/check-openspec.sh       (strict deltas, no stale paths)
+#  12. scripts/publish.sh --self-test + scripts/smoke-artifact.sh (release tooling)
+#  13. stage-2 wait-word conformance    (Linux only; the module is cfg'd away
 #                                       elsewhere)
-#  13. scripts/flake-check.sh          (the full ignored pack, retried:
+#  14. scripts/flake-check.sh          (the full ignored pack, retried:
 #                                       every `#[ignore]`d spine plus the
 #                                       failure-injection binaries
 #                                       `failure_*`; the soak and crash lanes
 #                                       are excluded here and run under --soak)
-#  14. the known-unknowns register, printed alongside the result
+#  15. the known-unknowns register, printed alongside the result
 #
 # Every step runs even when an earlier one fails, and the exit status is
 # non-zero if any step failed, so one run reports every regression it can. The
@@ -212,6 +214,7 @@ step_shared_memory() {
   wasm-tools print "$artifact" | grep -E '\(memory .*shared'
 }
 step_wasm_patches() { scripts/check-wasm-patches.sh; }
+step_engine_boundary() { scripts/check-engine-boundary.sh; }
 step_traceability() {
   # The classifier self-test fails when an attached annotation stops counting
   # or a detached one starts counting; run it before the real report so a
@@ -266,6 +269,7 @@ else
   add_step "wasm prerequisites" step_wasm_prereqs
   add_step "atomics shared-memory declaration" step_shared_memory
   add_step "wasm patch guard" step_wasm_patches
+  add_step "engine boundary" step_engine_boundary
   add_step "spec traceability" step_traceability
   add_step "openspec strict validation" step_openspec
   add_step "release tooling and artifact smoke" step_release_tools

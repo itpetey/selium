@@ -55,8 +55,8 @@ cp -R /tmp/fuzz-nightly/fuzz-corpus-<target>-*/. fuzz/corpus/<target>/
 ```
 
 Add `--repo <owner>/<repo>` if `gh` reports a 404 because it resolved the wrong
-remote, and use underscores in the target name (`module_probing`, not
-`module-probing`).
+remote, and use underscores in the target name (`frame_codec`, not
+`frame-codec`).
 
 This is the **corpus**, not a crash. If a run failed, download
 `fuzz-artifacts-<target>-*` and follow

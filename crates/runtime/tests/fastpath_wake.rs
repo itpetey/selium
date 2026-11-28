@@ -65,6 +65,7 @@ fn drain_logs(runtime: &Runtime, process_id: u64) -> Vec<String> {
 // scenario: shared-page-fastpath/guest-notify-emission-on-ring-writes/feature-gated-guest-write
 // scenario: shared-page-fastpath/unified-shared-region-wait-registry-stage-1/guest-write-wakes-outbound-drainer
 // scenario: shared-page-fastpath/detection-not-configuration/attach-detects-capability
+// scenario: shared-page-fastpath/fast-path-detection-from-engine-probe/attach-detects-capability
 
 /// Task 5.1: a fast-path guest's atomic notify wakes the host drainer with
 /// **no runtime kick** for the entire connection lifecycle.
@@ -281,85 +282,17 @@ fn net_demo_wasm_path() -> PathBuf {
     PathBuf::from(target_dir).join("wasm32-unknown-unknown/debug/selium_net_demo_atomics.wasm")
 }
 
-/// Minimal WASM scan for the fast-path signals: any memory entry declaring a
-/// shared flag (bit 1 of the limits flags), and the `memory.atomic.notify`
-/// opcode sequence (`0xFE 0x00`) in the code section. Malformed modules
-/// report `false` (the safe fallback).
+/// Engine probe facts for the fast-path signals: any memory entry declaring a
+/// shared flag, and the `memory.atomic.notify` opcode sequence (`0xFE 0x00`) in
+/// the code section. Malformed modules report `false` (the safe fallback).
 fn probe_atomics(module: &[u8]) -> (bool, bool) {
-    let mut shared_memory = false;
-    let mut atomic_notify = false;
-    if module.len() < 8
-        || module.get(..4) != Some(b"\0asm")
-        || module.get(4..8) != Some(&[0x01, 0x00, 0x00, 0x00])
-    {
-        return (false, false);
+    match wasmtiny::probe(module) {
+        Ok(facts) => (
+            facts.memories.iter().any(|memory| memory.shared),
+            facts.uses_atomic_notify,
+        ),
+        Err(_) => (false, false),
     }
-    let mut pos = 8usize;
-    while pos < module.len() {
-        let Some((id, payload)) = read_section(module, &mut pos) else {
-            break;
-        };
-        match id {
-            5 => shared_memory |= scan_shared_memory(payload),
-            10 => atomic_notify |= payload.windows(2).any(|pair| pair == [0xFE, 0x00]),
-            _ => {}
-        }
-    }
-    (shared_memory, atomic_notify)
-}
-
-fn read_leb_u32(bytes: &[u8], mut pos: usize) -> Option<(u32, usize)> {
-    let mut result: u32 = 0;
-    let mut shift = 0;
-    loop {
-        let byte = *bytes.get(pos)?;
-        pos += 1;
-        result |= u32::from(byte & 0x7F) << shift;
-        if byte & 0x80 == 0 {
-            return Some((result, pos));
-        }
-        shift += 7;
-        if shift >= 32 {
-            return None;
-        }
-    }
-}
-
-fn read_section<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
-    let id = *bytes.get(*pos)?;
-    *pos += 1;
-    let (size, next) = read_leb_u32(bytes, *pos)?;
-    let payload = bytes.get(next..next + size as usize)?;
-    *pos = next + size as usize;
-    Some((id, payload))
-}
-
-fn scan_shared_memory(payload: &[u8]) -> bool {
-    let (count, mut pos) = match read_leb_u32(payload, 0) {
-        Some(v) => v,
-        None => return false,
-    };
-    for _ in 0..count {
-        let Some(flags) = payload.get(pos).copied() else {
-            return false;
-        };
-        pos += 1;
-        let (_, next) = match read_leb_u32(payload, pos) {
-            Some(v) => v,
-            None => return false,
-        };
-        pos = next;
-        if flags & 0x01 != 0 {
-            let Some((_, next)) = read_leb_u32(payload, pos) else {
-                return false;
-            };
-            pos = next;
-        }
-        if flags & 0x02 != 0 {
-            return true;
-        }
-    }
-    false
 }
 
 /// Polls the guest log channel until a message containing `needle` appears.

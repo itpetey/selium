@@ -144,8 +144,11 @@ unwrap_used = "warn"
 getrandom = { git = "https://github.com/seliumlabs/getrandom", rev = "1cd6d1f288be4a8dfe2f72aac02add4b8c3e0ac5" }
 # Drop this entry once ring releases a 0.17.x built on getrandom 0.4.
 ring = { git = "https://github.com/briansmith/ring", rev = "840167e18e4fa837eb48de46500454a616a15a6e" }
+# For engine work, keep the wasmtiny checkout side-by-side and switch these
+# two entries to the path patches below; a plain checkout must build without
+# a sibling checkout.
+wasmtiny = { git = "https://github.com/seliumlabs/wasmtiny", rev = "c9898aeacf65071e43dc05a9cfc42ad639d30fec" }
+wasmtiny-aotc = { git = "https://github.com/seliumlabs/wasmtiny", rev = "c9898aeacf65071e43dc05a9cfc42ad639d30fec" }
 # wasmtiny = { path = "../wasmtiny/crates/core" }
 # wasmtiny-aotc = { path = "../wasmtiny/crates/aotc" }
-wasmtiny = { git = "https://github.com/seliumlabs/wasmtiny", rev = "867c5b25361c225d08c342577232763f4f9aeb65" }
-wasmtiny-aotc = { git = "https://github.com/seliumlabs/wasmtiny", rev = "867c5b25361c225d08c342577232763f4f9aeb65" }
 web-time = { path = "vendor/web-time" }

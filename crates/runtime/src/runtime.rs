@@ -1188,7 +1188,7 @@ mod tests {
         wat::parse_str(format!(
             r#"(module
                 (import "selium" "mailbox_register" (func $mb (param i32 i32)))
-                (memory 1)
+                (memory 1 2 shared)
                 (func (export "boot") (result i32)
                   (i32.const {mailbox_base}) (i32.const {mailbox_len}) (call $mb)
                   (i32.const {wake_word}) (i32.const 0) (i32.store)

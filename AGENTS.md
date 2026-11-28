@@ -62,10 +62,13 @@ cargo test -p selium-guest
   4. `cargo build --target wasm32-unknown-unknown -p selium-spine-demo -p selium-discovery`
   5. `cargo test -p selium-runtime --test spine -- --ignored`
   6. `scripts/check-wasm-patches.sh` (guards the ring/getrandom wasm patches against silent fallback to the JS-backed RNG; see `[patch.crates-io]` in `Cargo.toml`)
-  7. `scripts/check-traceability.sh` and `scripts/check-openspec.sh` (scenario
+  7. `scripts/check-engine-boundary.sh` (rejects a wasm parser or platform
+     wait-word syscall reintroduced downstream of wasmtiny)
+  8. `scripts/check-traceability.sh` and `scripts/check-openspec.sh` (scenario
      evidence and strict OpenSpec/stale-change checks)
 - **Workspace dependencies** - Use `[workspace.dependencies]` in root `Cargo.toml`. Do not pin different versions.
 - **wasmtiny dependency** - The workspace pins `wasmtiny` and `wasmtiny-aotc` by git revision in `[patch.crates-io]`, so a plain checkout builds without a sibling checkout. For engine work, uncomment the `path = "../wasmtiny/..."` lines in the root `Cargo.toml`, keep the two repos side-by-side, and keep changes to the engine minimal and spec-driven.
+- **AOT is the default engine path** - wasmtiny ships AOT by default (cranelift-backed `.aot` artifacts) and keeps a feature-gated interpreter as the reference oracle. Multithreaded guests run on AOT instances. Selium does not link a second engine, and `selium-runtime` never compiles wasm itself.
 - **International English only** - Do not use American English anywhere in the project unless required for calling third party APIs.
 - **WASM page size is 64 KiB** - `WASM_PAGE_SIZE` (65536) is the page unit for region offsets; `RING_HEADER_SIZE` (4096) is the ring coordination-header layout constant. Never conflate them.
 
@@ -172,6 +175,24 @@ pub type Result<T> = std::result::Result<T, Error>;
 - `selium-guest`: ergonomic guest SDK (typed handles, codecs, tracing, async reactor; durable-log/blob handles are RPC clients of `selium-store`)
 - `selium-guest-macros`: procedural macros for entrypoints and interface metadata
 - `selium-memory` / `selium-shm` / `selium-wire`: shared-memory substrate, ring channels, and transport-agnostic messaging patterns
+
+### Engine/host boundary
+
+wasmtiny owns the engine; Selium owns policy. Reimplementing an engine concern
+downstream is a gate failure (`scripts/check-engine-boundary.sh`), not a review
+preference.
+
+| Concern | Owner |
+| --- | --- |
+| Wasm parsing, validation, section/opcode facts (`wasmtiny::probe`) | wasmtiny |
+| Concurrent instance execution; AOT worker-pool mechanics (`aot::WorkerPool`) | wasmtiny |
+| Host wait/wake primitives on shared mappings (`runtime::os_wake`) | wasmtiny |
+| AOT compiler, artifact format, artifact verification | wasmtiny |
+| Coverage-guided fuzzing of engine surfaces and its seed corpus | wasmtiny |
+| Guest ABI, hostcalls, capability enforcement | Selium |
+| Worker count, stop signal, fault presentation, reaping, activity events | Selium |
+| Ring protocol, frame codec, shared-region layout, multi-memory header | Selium |
+| Process lifecycle, metering windows, tenant budgets, bootstrap | Selium |
 
 ### Design rules
 - Keep `selium-kernel` primitive. Do not move guest policy or orchestration logic into it.

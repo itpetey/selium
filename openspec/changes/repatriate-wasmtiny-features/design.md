@@ -45,19 +45,23 @@ Current state that shapes the approach:
 wasmtiny exposes a probe over module bytes that returns facts, not decisions:
 
 ```rust
-pub struct ModuleProbe<'a> {
-    pub memories: &'a [MemoryType],
-    pub exports: &'a [ExportType],
-    pub imports: &'a [Import],
-    pub custom_sections: &'a [CustomSection<'a>],
+pub struct ModuleProbe {
+    pub memories: Vec<MemoryType>,
+    pub exports: Vec<ExportType>,
+    pub imports: Vec<Import>,
+    pub custom_sections: Vec<CustomSection>,
+    pub uses_atomic_notify: bool,
 }
 
-pub fn probe(bytes: &[u8]) -> Result<ModuleProbe<'_>>;
+pub fn probe(bytes: &[u8]) -> Result<ModuleProbe>;
 ```
 
-The parser must retain custom sections (it currently drops them) so Selium can
-read its ABI version without a second scan. `code_contains`/atomic-notify
-detection also moves upstream because it depends on instruction encoding.
+The probe owns its facts (rather than borrowing a temporary parse) and runs
+the same parser and validator as the engine loader, so malformed input returns
+`Err` instead of partial facts. The parser retains custom sections (it
+previously dropped them) so Selium can read its ABI version without a second
+scan. `uses_atomic_notify` moves upstream because it depends on instruction
+encoding.
 
 Selium keeps `AbiVersionDeclaration`, `WORKER_ENTRY_EXPORT`,
 `fast_path_capable()`, and `multithreaded()` as a small adapter.

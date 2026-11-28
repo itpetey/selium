@@ -100,3 +100,33 @@ pub(super) fn region_fast_path_active(
         .get(&shared_id)
         .is_some_and(|voters| !voters.is_empty() && voters.values().all(|capable| *capable))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    // scenario: shared-page-fastpath/all-attachers-must-be-capable/mixed-attachers
+    #[test]
+    fn region_fast_path_requires_every_attacher_to_be_capable() {
+        let mut attachments: HashMap<u64, HashMap<ProcessId, bool>> = HashMap::new();
+        let region = 7;
+        attachments.entry(region).or_default().insert(1, true);
+        assert!(
+            region_fast_path_active(&attachments, region),
+            "a single capable attacher activates the fast path"
+        );
+
+        attachments.entry(region).or_default().insert(2, false);
+        assert!(
+            !region_fast_path_active(&attachments, region),
+            "an incapable attacher keeps transition kicks on"
+        );
+
+        attachments.entry(region).or_default().remove(&2);
+        assert!(
+            region_fast_path_active(&attachments, region),
+            "the fast path resumes once the incapable attacher detaches"
+        );
+    }
+}

@@ -2,8 +2,8 @@
 # Run cargo test under Linux on Docker — the environment CI actually tests in.
 #
 # Why this exists: parts of the workspace only compile or behave on Linux.
-# The os_wait_word module (Stage 2 wait-words) is cfg'd to
-# linux/windows/freebsd — those tests never even build on a macOS host, and
+# The engine's Stage 2 host wait-word backend (wasmtiny's `os_wake`) is cfg'd
+# to linux/windows/freebsd — those tests never even build on a macOS host, and
 # the futex-backed implementation can only be exercised on Linux. More
 # broadly, std lock primitives differ per platform (see scripts/clippy.sh),
 # so a green local test run does not imply a green Linux CI run. This script

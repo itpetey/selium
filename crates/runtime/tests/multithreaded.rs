@@ -131,7 +131,7 @@ fn aggregate_observation(
 fn cpu_bound_module(iterations: u32) -> String {
     format!(
         r#"(module
-    (memory 1)
+    (memory 1 64 shared)
     (func (export "boot") (result i32) i32.const 0)
     (func (export "__selium_guest_worker") (param $id i32) (result i32)
       (local $i i32)
@@ -311,7 +311,7 @@ fn parking_worker_module() -> String {
     format!(
         r#"(module
     (import "selium" "mailbox_register" (func $mb (param i32 i32)))
-    (memory 1)
+    (memory 1 64 shared)
     (func (export "boot") (result i32)
       (i32.const {MAILBOX_BASE}) (i32.const {mailbox_len}) (call $mb)
       ;; Zero the shared wake word (the host's mailbox_register only sets the
@@ -346,7 +346,7 @@ fn pool_descriptor(name: &str, module_id: &str, module_text: &str) -> SystemGues
 /// wait re-checks, so a spurious wake cannot deadlock the pair.
 fn rendezvous_worker_module() -> String {
     r#"(module
-    (memory 1)
+    (memory 1 64 shared)
     (func (export "boot") (result i32) i32.const 0)
     (func (export "__selium_guest_worker") (param $id i32) (result i32)
       (local $current i32)
@@ -636,7 +636,7 @@ fn working_parked_worker_module(iterations: u32) -> String {
     format!(
         r#"(module
     (import "selium" "mailbox_register" (func $mb (param i32 i32)))
-    (memory 1)
+    (memory 1 64 shared)
     (func (export "boot") (result i32)
       (i32.const {MAILBOX_BASE}) (i32.const {mailbox_len}) (call $mb)
       (i32.const {wake_word}) (i32.const 0) (i32.store)

@@ -328,7 +328,7 @@ impl MemoryRegistry {
         // them on the region's host mapping address. Emitted only when the
         // engine's platform-wake support is compiled in and this host has a
         // wired wait-word; otherwise a no-op.
-        if crate::os_wait_word::available()
+        if wasmtiny::runtime::os_wake::SUPPORTED
             && guard.host_wait_support() == HostWaitSupport::RegistryAndOsWake
         {
             let region = guard.get_region(region_id).map_err(map_wasm_error)?;
@@ -349,7 +349,7 @@ impl MemoryRegistry {
             // SAFETY: as above; `word` is a valid, aligned 4-byte slot in
             // live shared memory for the duration of the call.
             unsafe {
-                crate::os_wait_word::wake(word, count);
+                wasmtiny::runtime::os_wake::wake(word, count);
             }
         }
         drop(guard);
@@ -378,7 +378,7 @@ impl MemoryRegistry {
     /// AND this host has a wired wait-word primitive. Otherwise Stage 1 is
     /// used with identical semantics.
     pub fn stage2_active(&self) -> bool {
-        crate::os_wait_word::available()
+        wasmtiny::runtime::os_wake::SUPPORTED
             && self.host_wait_support() == HostWaitSupport::RegistryAndOsWake
     }
 

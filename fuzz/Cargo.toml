@@ -12,7 +12,6 @@ libfuzzer-sys = "0.4"
 selium-abi = { path = "../crates/abi" }
 selium-memory = { path = "../crates/memory" }
 selium-shm = { path = "../crates/shm" }
-wasmtiny = { git = "https://github.com/seliumlabs/wasmtiny", rev = "867c5b25361c225d08c342577232763f4f9aeb65" }
 
 [[bin]]
 name = "hostcall_envelope"
@@ -31,13 +30,6 @@ bench = false
 [[bin]]
 name = "frame_codec"
 path = "fuzz_targets/frame_codec.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "module_probing"
-path = "fuzz_targets/module_probing.rs"
 test = false
 doc = false
 bench = false

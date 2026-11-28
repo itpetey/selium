@@ -52,7 +52,6 @@ jobs:
           - hostcall_envelope
           - multi_memory_header
           - frame_codec
-          - module_probing
     env:
       CARGO_TERM_COLOR: always
       FUZZ_TARGETS: ${{ matrix.target }}
