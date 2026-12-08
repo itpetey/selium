@@ -35,6 +35,8 @@ Alternatives considered: (a) keep cooperative execution and add a bounded poll s
 
 Cost accepted: all system-guest builds move to the nightly `-Zbuild-std` atomics path; `build-all.sh`'s wasm-prerequisites step gets slower and artifacts grow. System guests' linear memories become shared; their internal state stays single-flight per task (existing pool invariant), so no guest code changes beyond the feature flag are expected.
 
+*Implementation note:* the engine TLS/indirect-context support this decision depends on landed at wasmtiny `e7516150` (PR #21). The rollout needed two runtime/SDK fixes first (pooled-guest async bootstrap failure surfacing, and cross-guest wake delivery to worker-parked tasks); `multithreaded-system-guest-rollout` delivered those and the rollout itself, so every system guest now runs on the pool. Its wake carrier is a lossless wake bitmap addressed by task or by region, not the parking-word bump this decision's original wording described.
+
 ### D2 — Readiness milestones are descriptor-declared, host-observed activity events
 
 Decision: system-guest descriptors declare named readiness milestones; the host observes each milestone's firing (a listener bind hostcall completing, a CA issuance, a configured listener accepting) and records it as a typed activity event. An await helper (bounded query with typed not-ready naming the service) sits next to the activity log for embedders and tests. No start is gated, withheld, or reordered.
@@ -45,7 +47,9 @@ Alternatives considered: (a) a host-side sequencer that withholds starts until p
 
 ### D3 — Lossless observation is a kernel-side mirror, not a new channel semantics change
 
-Decision: the kernel mirrors every accepted log record into a bounded per-process host-side buffer at publication time (in the same code path that already accepts the frame into the ring, so the mirror cannot miss a record the ring accepted). The live ring keeps `Drop` backpressure and weak-drain semantics for streaming consumers; assertion helpers read the mirror.
+Decision: the kernel mirrors every log record the host admits from a guest's log channel into a bounded per-process host-side buffer (in the same code path that drains the frame from the ring, so the mirror cannot miss a record the host admitted). The live ring keeps `Drop` backpressure and weak-drain semantics for streaming consumers; assertion helpers read the mirror.
+
+*Admission-time note (recorded during review):* mirroring therefore starts at host admission rather than at guest publication — a burst that overflows the ring between two host drains is not retained, because no reader can prevent an overwrite on a Drop ring. The spine guests publish far below ring capacity between drains, so the window is closed by volume margin; `reader-strength-as-capability` proposes closing it by construction with an upgraded host drainer holding every log channel.
 
 Rationale: the failure class is "the record existed but the observer lost it" (ring overwrite, exit-time reap into the process-exited activity message). Mirroring at accept time makes observation monotonic without touching the guest-facing transport or adding backpressure that could stall guests. A bounded per-process mirror (sized generously above any legitimate test log volume, e.g. a few thousand records) keeps teardown bounded.
 
@@ -53,7 +57,7 @@ Alternatives considered: (a) give the log ring `Park` backpressure — rejected:
 
 ### D4 — Unpin user-space tools; keep dated toolchains
 
-Decision: gate and CI use system-installed `wasm-tools`/`openspec` and assert capability (a built module prints; strict validation runs), never version identity. Rust stable and the dated nightly stay pinned because `-Zbuild-std` builds need a known-good nightly and "system version" is meaningless for a toolchain on a fresh runner. This supersedes the uncommitted workflow edits that pin wasm-tools to 1.259.0: the pin install lines and the gate's `WASM_TOOLS_VERSION` assertion are removed rather than reconciled.
+Decision: gate and CI use system-installed `wasm-tools`/`openspec` and assert capability (a built module prints; strict validation runs), never version identity. Rust stable stays dated, because "system version" is meaningless for a toolchain on a fresh runner. The nightly was dated here as well ("`-Zbuild-std` builds need a known-good nightly"); `multithreaded-system-guest-rollout` reversed that once the platform's own guests moved to the nightly build: the newest compiler building them is the regression test against future compiler changes, so the nightly tracks the latest release. This supersedes the uncommitted workflow edits that pin wasm-tools to 1.259.0: the pin install lines and the gate's `WASM_TOOLS_VERSION` assertion are removed rather than reconciled.
 
 Rationale: the pin broke every gate run the day 1.263.0 released — the failure the pin existed to prevent. A print-only tool whose output format is asserted structurally (declared shared memory present in the printed module) does not need version identity, and `wat 1.263` is already in the workspace dependency tree, so the ecosystem has moved.
 
@@ -73,7 +77,7 @@ Rationale: a bound cannot distinguish slow from dead; an event await can, and it
 
 ## Risks / Trade-offs
 
-- [Nightly `-Zbuild-std` for all system guests makes wasm prerequisites slower and hostage to nightly regressions] → the dated nightly pin stays; a broken nightly fails the prerequisites step loudly (setup error, not a test failure) and is visible as such.
+- [Nightly `-Zbuild-std` for all system guests makes wasm prerequisites slower and hostage to nightly regressions] → a broken nightly fails the prerequisites step loudly (setup error, not a test failure) and is visible as such. The nightly is deliberately not pinned (see D4): a nightly regression is meant to surface in the gate, on the platform's own guests, rather than be hidden by a pin.
 - [Shared-memory multithreaded system guests surface new races their cooperative builds never hit] → the pool's single-flight task invariant and stage-2 wait-word conformance lane already cover this class; the spine, soak, and failure-injection lanes are the acceptance coverage, and the interpreter remains the reference oracle for differential triage.
 - [Mirror retention could grow unbounded under a pathological guest] → hard per-process bound with drop-oldest; the bound is asserted in a soak lane check.
 - [Unpinned tools could change output format and silently weaken a check] → checks assert structure (the printed module declares shared memory), which is the contract; a formatting-only change cannot pass a structural assertion that should fail.
@@ -91,4 +95,4 @@ Rationale: a bound cannot distinguish slow from dead; an event await can, and it
 ## Open Questions
 
 - Whether the durable mirror should also feed the `ProcessExited` activity message (replacing the exit-time channel drain) or remain a separate buffer — answerable during implementation without changing the spec's observable properties.
-- Whether the watchdog wrapper should wrap individual `cargo test` invocations per binary (current retry granularity) or move to per-test granularity via `--exact` — an implementation detail of `flake-check.sh`, decidable when the wrapper lands.
+- Whether the watchdog wrapper should wrap individual `cargo test` invocations per binary or move to per-test granularity via `--exact` — decided when the wrapper landed: it bounds each `cargo test` invocation (the retry granularity `flake-check.sh` already had) and names the hung test from the runner's output. Per-test granularity would change libtest's own reporting and was not needed: the invocation bound already keeps one hang from costing the lane.

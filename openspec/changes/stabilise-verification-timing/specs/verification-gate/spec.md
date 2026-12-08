@@ -3,8 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: User-Space Tool Versions Are Not Pinned
-
-Gate and CI lanes SHALL use the system-installed versions of user-space tools (wasm-tools, openspec) without asserting exact version identity. A lane SHALL verify a tool's presence and capability (it can print a built module, it can validate changes), not its version string. Rust toolchains remain dated for `-Zbuild-std` reproducibility; this requirement covers installable user-space tools only.
+Gate and CI lanes SHALL use the system-installed versions of user-space tools (wasm-tools, openspec) without asserting exact version identity: a lane SHALL verify a tool's presence and capability (it can print a built module, it can validate changes), not its version string. This covers installable user-space tools only; Rust stable is dated, and the nightly for the atomics guests tracks the latest release by decision (`multithreaded-system-guest-rollout`).
 
 #### Scenario: Gate passes with a newer tool release
 
@@ -17,13 +16,12 @@ Gate and CI lanes SHALL use the system-installed versions of user-space tools (w
 - **THEN** it SHALL check the tool is installed and functional, and SHALL NOT compare its version against a recorded pin
 
 ### Requirement: Per-Test Watchdog
-
-Every gate lane that executes tests SHALL bound each test with a watchdog, so a hung test is stopped and reported by name within the lane, and the lane's remaining steps and result summary still run.
+Every gate lane that executes tests SHALL bound each test invocation (one `cargo test` run) with a watchdog, so a hung test is stopped and reported by name within the lane, and the lane's remaining steps and result summary still run. The watchdog bounds the invocation, not each test inside it; the hung test's name SHALL come from the runner's own output, with the test binary as the fallback.
 
 #### Scenario: Hung test is stopped and named
 
-- **WHEN** a test hangs past the lane's watchdog budget
-- **THEN** the watchdog SHALL stop the test, report it by name as a hang, and the lane SHALL continue to its remaining steps and print its result summary
+- **WHEN** a test hangs past its invocation's watchdog budget
+- **THEN** the watchdog SHALL stop the invocation, report the hung test by name (or its test binary when no name was printed), and the lane SHALL continue to its remaining steps and print its result summary
 
 ### Requirement: Pack Prerequisites Are Built In Every Pack-Running Lane
 

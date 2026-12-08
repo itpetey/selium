@@ -37,6 +37,53 @@ system-guest assets (not bundled yet), and running the full spine set on each
 non-Linux target — the per-target smoke proves startup and guest bootstrap, not
 the whole platform.
 
+## Pooled guests have no per-worker thread-local state — only the SDK's own use is guarded
+
+Every wasmtiny revision before the pinned `e751615` gave a pooled guest's
+whole worker pool one shared `__tls_base`-relative thread-local cell (its
+documented contract: "without it a `__tls_base`-relative thread-local is
+shared across invocations"). Reading such a cell as "the task this worker is
+polling" is what parked the HTTPS connector's forwarded requests
+intermittently until generation wakes were addressed by region (see
+`multithreaded-system-guest-rollout`, design D6). `e751615` changed the
+contract: `invoke_shared` — the path the worker pool enters through — gives
+each invocation a private, zeroed TLS block initialised by the module's
+`__wasm_init_tls`, provided the module exports `__tls_base`, `__wasm_init_tls`
+and a nonzero `__tls_size` (the atomics build recipe does), and per invocation
+rather than per thread: a worker keeps its own only because it parks inside
+its single invocation. The engine's own test pins that
+(`concurrent_invocations_get_private_tls_blocks`); no Selium-side test does.
+
+Selium nevertheless rests nothing on it. The SDK admits a `thread_local!`
+only under a stated policy, and `pooled_state_is_not_thread_local` enforces
+it: the executor's "task being polled" cell is read only on the cooperative
+build, and a pooled guest's generation wakes are addressed by region, which
+needs no task identity at all. The same file rejects a `parking_lot`
+dependency in any guest manifest (its wasm parker panics without the crate's
+`nightly` feature, which is how the pooled QUIC connector died) — in the
+guest manifests, in the SDK crate manifests, and in the resolved wasm
+dependency closure of `selium-guest` (`cargo tree`), so the dependency
+cannot arrive through a feature toggle or a transitive default either. What
+is **not** guarded: guest crates' own `thread_local!` use beyond the SDK, and
+the dependencies. `std`, `tokio` (its cooperative budget is a thread-local),
+`rustls`/`ring` and others carry thread-locals whose privacy on a pooled
+guest rests entirely on that engine contract; each is believed benign for
+the way the guests use them, but nothing in this workspace asserts it, and a
+dependency upgrade could add one that is not.
+
+## Stopping a cooperative guest does not exclude an in-flight poll
+
+`stop_process` detaches a cooperative guest's region mappings without first
+taking the execution guard that serialises its reactor polls, so a late
+wake's poll can still be running inside the guest while its regions go away
+and trap with `MemoryOutOfBounds`. Observed once in a traced DNS spine run,
+in the last 200 ms of a passing test while the test's own `stop_process` ran.
+The guest is being destroyed at that point, so the trap is harmless there,
+and the pooled path is unaffected (its workers observe the stop word before
+teardown joins the pool); nothing asserts the ordering, and a teardown that
+needed the guest's final pass to complete — a flush, a durable record —
+could not rely on it.
+
 ## Multi-host and distributed behaviour is not tested
 
 Every spine binds loopback or a single host: no cross-machine networking,
@@ -66,12 +113,81 @@ machine, fail a real `fsync`, kill a guest process mid-write from outside, or
 corrupt the storage medium beneath the file, so filesystem-level ordering
 guarantees are assumed, not tested.
 
+## Pooled system guests: what the evidence does not cover
+
+Every platform system guest is built multithreaded with the atomics target and
+executes on a dedicated AOT worker pool. The wake graph that blocked the first
+rollout is closed and regression-tested: host-to-guest task wakes travel a
+lossless coalescing bitmap (the 32-slot ring they used to share dropped every
+wake past its capacity), a generation wait is addressed to the guest by region
+so a wait registered through a wrapped future waker is still deliverable, and
+a pooled guest that exits before its declared startup milestone fails
+bootstrap by name. The engine's per-invocation TLS and indirect-context
+support every pooled guest is built for (the atomics recipe exports the TLS
+symbols) is exercised by every pooled spine; as recorded above, nothing in
+Selium depends on it.
+
+What remains unknown:
+
+- The spines' serving guests and probes (`quic-demo`, `dns-demo`, the
+  `*-probe` fixtures) are not system guests and stay on the cooperative
+  reactor. For those protocols the pooled evidence therefore covers the
+  connector side, not the serving side; `http-demo` is the pooled serving
+  guest the HTTPS spine exercises.
+- The soak and crash-consistency lanes pass on the Linux gate with every
+  system guest pooled, but each has done so once, and the ignored pack has
+  passed pooled in a single run. One green pass cannot separate "fixed" from
+  "not yet observed": the first pooled pack run surfaced a pre-existing
+  kernel poller race (an edge already pending at registration was dropped)
+  and a racy assertion in a new lane. The scheduled lane's repeated pack run
+  is still the flake census.
+- A teardown race on the cooperative path (the entry "Stopping a
+  cooperative guest does not exclude an in-flight poll", above) was observed
+  again in a traced DNS run, as the demo logging a guest poll after its
+  mailbox had been reclaimed. It predates this change, affects only guests
+  without the worker entry, and is not fixed.
+- A bucket collision in the wake bitmap costs one spurious poll and never a
+  lost wake. A guest that parks a very large number of tasks on one region
+  pays that poll per advance; the cost is not measured under adversarial task
+  counts.
+- `route-ready` is a proxy for resident. The milestone fires at the guest's
+  attachability declaration, the host-visible step before its discovery
+  registration RPC, so a guest that declares its route and then fails to
+  register it is still reported resident. There is no host-visible trigger
+  for the registration itself without a new ABI surface; the connector
+  milestone (`listener-bound`) has the same shape, firing at the bind before
+  the route is registered.
+- `bridge-channel` declares no startup milestone. It is a per-connection
+  child the bridge spawns, and its first act is an attach, for which no
+  host-observable trigger exists; an asynchronous startup failure of that
+  guest is therefore still reported as success. Every other system guest
+  declares one in every descriptor the spines boot it from.
+- Two residuals of the starved-stop budget (from
+  `stabilise-verification-timing` 4.4): the scheduling-delay sample that
+  selects the extended stop budget is taken once at pool provisioning, so
+  load arising between spawn and stop is invisible to it (closing that
+  needs the engine to accept a budget at stop time); and no end-to-end
+  regression drives a worker that joins between the nominal and extended
+  budgets — the selection is asserted at the mapping level only.
+- The CPU-quota default for worker counts is verified only as a pure
+  mapping (`worker_count_honours_a_cpu_quota`) plus a host-conditional
+  assertion that is vacuous where no cgroup quota exists. No lane runs the
+  pool inside a quota-limited container (`docker run --cpus=…`), so
+  "pool sizes in a quota-limited container do not exceed the allowance" has
+  not been observed end to end.
+
 ## Load is bounded
 
 The soak lane exercises repeated spawns, timers, and registrations at a rate a
-CI runner can sustain. Sustained multi-tenant load, adversarial scheduling, and
-hour-scale runs are not covered, so slow leaks beyond the soak window are
-unknown.
+CI runner can sustain. The platform's system guests run on their own worker
+pools, so a long connector reactor pass — a TLS handshake under pack load —
+occupies the connector's workers instead of delaying every other guest's
+wakes: the kernel poller and timer threads keep delivering while it runs (the
+pooled scheduling-isolation lane pins that ordering). Milestone awaits and the
+durable log mirror keep convergence observation event-driven. Sustained
+multi-tenant load, adversarial scheduling beyond the worker pool, and
+hour-scale runs are still not covered, so slow leaks beyond the soak window
+are unknown.
 
 ## Adversarial wire input beyond the fuzz-smoke seed corpus
 
@@ -141,35 +257,33 @@ design question rather than a fixed race.
 `Context::resolve_ready` and protocol-handler resolution converge on
 route-watch events, but the initial authoritative `lookup` and the re-resolve
 after each appearance still ride the discovery RPC path. A permanently stalled
-discovery connection surfaces as a typed lookup error or the readiness bound,
-not as a converged route: there is no host-side readiness sequencer behind it.
+discovery connection surfaces as a typed lookup error or the milestone's
+liveness backstop, not as a converged route: there is no host-side readiness
+sequencer behind it.
 
-## A spine can miss its convergence bound under sequential load
+## Convergence is event-driven, but its backstop is still a wall clock
 
-The identity spine was observed hitting its onboarding convergence bound while
-several long spines ran back to back. One cause was diagnosed: the kernel
-poller's UDP rewrite ring dropped handshake datagrams under load, which surfaced
-as handshake and route-convergence timeouts. The ring is now 1 MiB, the
-connector's idle budget is 300 s, and the spine passes repeatedly on macOS.
-
-The same spines were unreliable inside the Linux Docker container used by the
-local gate: the connector logged `inbound ring full ... dropped datagram`, the
-bridge's handoff receive timed out, and the client's control-channel open ended
-as `connection lost`, while the identical tree passed natively. Root cause: when
-the shared rewrite ring filled, the kernel poller kept draining the OS socket
-and dropped every datagram it read, discarding the client's handshake
-retransmissions while the interpreted connector was inside a long TLS
-computation.
-
-The fix is in the poller: on a full ring it stops consuming the OS socket and
-sleeps 1 ms before re-arming, so the kernel receive buffer (and QUIC
-retransmission) absorbs the burst instead of the ring draining it into drops.
-Alongside it, the rewrite ring is 1 MiB, the connector's idle budget is 300 s,
-clients send keep-alive probes, and the reviewed handshake bound is 420 s. The
-identity spine now passes in the Linux container.
-
-Residual risk: a burst that exceeds both the kernel receive buffer and the 1 MiB
-ring can still drop, and the 1 ms pacing is a deliberate trade (a poller thread
-briefly sleeps under sustained pressure). Sustained adversarial datagram load
-is not covered; the bound is "the handshake completes", not "no packet is ever
+The spines await descriptor-declared readiness milestones and records in the
+kernel's durable log mirror; the reviewed bound (for example
+`OBSERVATION_BOUND` or `CONVERGENCE_BOUND`) now only catches a dead system.
+Convergence observation no longer depends on retry timing, and a connector's
+reactor pass runs on its own workers rather than on the thread that delivers
+other guests' wakes, so the earlier sequential-load failure mode no longer
+has a path to delay a handshake. Residual unknown: a burst that exceeds both
+the kernel receive buffer and the 1 MiB rewrite ring can still drop
+datagrams, and sustained adversarial datagram load is not covered; the claim
+is "the handshake completes / the milestone fires", not "no packet is ever
 dropped".
+
+## Log observation is lossless from admission, not from publication
+
+The kernel mirrors every log record the host admits (drains) from a guest's
+channel, bounded per process with drop-oldest retention, and the mirror
+outlives both ring overwrite and process exit. A record the ring overwrote
+*before any host drain* is not retained: no reader, weak or strong, can
+prevent an overwrite on a Drop ring, so the guarantee starts at host
+admission rather than at publication. The spine guests publish far below ring
+capacity between drains, so the window is closed by volume margin rather
+than by protocol; the `reader-strength-as-capability` change proposes
+closing it by construction with an upgraded host drainer holding every log
+channel.

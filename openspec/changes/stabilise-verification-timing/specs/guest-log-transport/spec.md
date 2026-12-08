@@ -4,12 +4,17 @@
 
 ### Requirement: Durable Host-Side Observation Of Log Records
 
-The kernel SHALL mirror every accepted guest log record into a durable host-side observation buffer at publication time. The mirror SHALL be ordered per process, SHALL retain records after the log ring has overwritten them, and SHALL retain a process's records after the process exits, each within a bounded per-process retention. The lossy weak-drain channel semantics (no reader backpressure, overwrite-skip) SHALL remain unchanged for consumers of the live ring.
+The kernel SHALL mirror every guest log record the host admits (drains) from a log channel into a bounded per-process observation buffer. The mirror SHALL be ordered per process, retain records after the log ring has overwritten them, and retain a process's records after the process exits. The guarantee starts at host admission, not at publication. The live ring's weak-drain semantics (no reader backpressure, overwrite-skip) SHALL remain unchanged.
 
 #### Scenario: Mirrored record survives ring overwrite
 
 - **WHEN** a guest publishes log records faster than any reader drains, until the ring's oldest records are overwritten
-- **THEN** every published record SHALL remain observable through the host-side mirror
+- **THEN** every record the host admitted before the overwrite SHALL remain observable through the host-side mirror
+
+#### Scenario: Admission caveat is honest
+
+- **WHEN** a guest overwrites its ring before any host drain admits the overflowing records
+- **THEN** those records are not retained by the mirror, and the platform records the residual window as a known limit rather than claiming publication-time losslessness
 
 #### Scenario: Mirrored records survive process exit
 

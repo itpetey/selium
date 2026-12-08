@@ -15,7 +15,12 @@ rejected alternatives, and the invariants that guide contributions.
 The platform's **spine** and its **system guests** work and are continuously
 tested:
 
-- Real WASM guests (`wasm32-unknown-unknown`, no WASI) executing on wasmtiny
+- Real WASM guests (`wasm32-unknown-unknown`, no WASI) executing on wasmtiny;
+  every platform system guest is built multithreaded and runs on a dedicated
+  AOT worker pool (the atomics build `scripts/build-all.sh` and the test
+  harness produce, with lossless wake delivery), while a plain stable build of
+  the same crate and any guest that does not export the worker entry use the
+  cooperative single-worker reactor
 - The hostcall ABI (`selium-abi`, rkyv-encoded): capability-gated shared
   memory alloc/attach, host queues, durable volumes, process lifecycle,
   activity and guest logs

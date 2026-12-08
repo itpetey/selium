@@ -36,7 +36,7 @@ Crash-consistency tests SHALL interrupt actual store, identity, and control-plan
 - **THEN** restart SHALL reconcile to a state consistent with the acknowledgements already returned
 
 ### Requirement: Verification Tools And Artifact Paths Are Reproducible
-The gate SHALL use pinned toolchain and utility versions and SHALL resolve Cargo artifacts from the configured target directory in both native and container execution.
+The gate SHALL resolve Cargo artifacts from the configured target directory in both native and container execution. Toolchain and tool policy is deliberate per kind: Rust stable is pinned to a dated version; the nightly that builds the atomics guests is the moving `nightly` channel, tracked on purpose as a regression test against compiler changes; user-space tools are capability-checked, not version-pinned.
 
 #### Scenario: Non-default Cargo target directory
 - **WHEN** `CARGO_TARGET_DIR` points outside the checkout's `target` directory
@@ -44,4 +44,4 @@ The gate SHALL use pinned toolchain and utility versions and SHALL resolve Cargo
 
 #### Scenario: Toolchain update is deliberate
 - **WHEN** CI or the local container gate runs without an intentional toolchain-bump change
-- **THEN** it SHALL use the checked-in stable, nightly, and utility versions rather than moving tags
+- **THEN** it SHALL use the checked-in stable version rather than a moving stable tag, the latest nightly, and the system-installed utilities

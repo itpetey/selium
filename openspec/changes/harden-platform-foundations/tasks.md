@@ -75,6 +75,14 @@
 - [x] 10.3 Add a `sel` subprocess spine through the real connector, bridge, and control plane; verify request mapping, stdout/stderr, and exit codes, and remove annotation-only CLI coverage.
 - [x] 10.4 Rename format-level crash tests accurately and add fault injection around actual store, identity, and control-plane append/sync/projection boundaries; verify restart replays exactly the state consistent with prior acknowledgements.
 - [x] 10.5 Pin stable and dated nightly toolchains plus `wasm-tools`/`cargo-audit` versions in local and CI entry points; verify unchanged pins resolve reproducibly and an intentional bump updates all lanes.
+
+> **10.5 superseded in part.** The user-space tool pins were removed by
+> `stabilise-verification-timing` (capability checks, never version identity),
+> and the nightly that builds the atomics guests is now the moving `nightly`
+> channel by decision (`multithreaded-system-guest-rollout`: the newest
+> compiler building the platform's own guests is the regression test against
+> future compiler changes). Only Rust stable remains dated. The delta
+> requirement below reflects that policy.
 - [x] 10.6 Make artifact guards honour `CARGO_TARGET_DIR` and add a non-default-target script regression; verify native/container gates inspect the artifacts Cargo actually built.
 - [x] 10.7 Classify latency reports explicitly, add scheduled repeated flake discovery, and replace timestamp lock files/sub-second assertions with OS-held locks, bounded acquisition, and behavioural evidence; verify slow legitimate runs neither hang nor lose locks.
 - [x] 10.8 Update the known-unknowns register for each remaining coverage limitation, including consumer write trust until its dedicated change lands; verify the gate prints accurate entries and no longer overstates platform, crash, or ABI coverage.
@@ -135,7 +143,9 @@
   `nightly-2026-10-25`, wasm-tools `1.259.0`, OpenSpec `1.16.0`) name the same
   versions, so a local gate and CI resolve the same tools; `publish.yml`'s
   artifact matrix installs the cross target *and* `wasm32-unknown-unknown` for
-  the pinned toolchain the checkout actually selects.
+  the pinned toolchain the checkout actually selects. *(Recorded at the time;
+  the utility pins and the dated nightly were later superseded — see the note
+  under 10.5.)*
 - Durable acknowledgement — `StoreRequest::Sync` is the explicit barrier the
   identity, accountant, and control-plane policy paths call after their append
   and before projecting or acknowledging; the store still owns batching for

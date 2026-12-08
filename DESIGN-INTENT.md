@@ -60,6 +60,23 @@ evidence.
    gate when a wasm parser or platform wait-word syscall is reintroduced
    downstream.
 
+   Guest modules that export the worker entry run on that generic AOT worker
+   pool (atomics build, wake delivery by a lossless bitmap and notify on the
+   shared wake word); the cooperative single-worker reactor remains the
+   compatibility path for guests that do not export it. Every platform system
+   guest is built that way and runs on the pool — a connector's reactor pass
+   occupies the connector's own workers, never the kernel poller or timer
+   thread. The cooperative reactor is now the path for test fixtures, demos
+   and user guests that have not opted in (see `docs/known-unknowns.md` for
+   what the pooled evidence does not cover). A module that exports the
+   worker entry without the atomics shape is rejected at spawn
+   (`InvalidPooledModule`) rather than run on either path: its build selected
+   the pooled reactor, and without shared memory and an atomic notify it has
+   no bitmap to carry wakes and no way to release a parked worker. The
+   atomics builds run on the latest nightly on purpose — the platform's own
+   guests compiling under each new compiler is the regression test against
+   compiler changes; only Rust stable is dated.
+
 5. **Dumb host, smart guest.**
    The host provides primitives (memory, signalling, storage, time,
    lifecycle) and enforcement. Policy — scheduling, supervision,

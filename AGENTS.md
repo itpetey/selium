@@ -61,7 +61,7 @@ cargo test -p selium-guest
   3. `cargo test --workspace --all-targets` (and `cargo test --workspace --doc`)
   4. `cargo build --target wasm32-unknown-unknown -p selium-spine-demo -p selium-discovery`
   5. `cargo test -p selium-runtime --test spine -- --ignored`
-  6. `scripts/check-wasm-patches.sh` (guards the ring/getrandom wasm patches against silent fallback to the JS-backed RNG; see `[patch.crates-io]` in `Cargo.toml`)
+  6. `scripts/check-wasm-patches.sh` (guards the ring/getrandom wasm patches against silent fallback to the JS-backed RNG; see `[patch.crates-io]` in `Cargo.toml`. It import-scans the pooled release system guests too, so run `scripts/build-all.sh --atomics-only` first when they are absent)
   7. `scripts/check-engine-boundary.sh` (rejects a wasm parser or platform
      wait-word syscall reintroduced downstream of wasmtiny)
   8. `scripts/check-traceability.sh` and `scripts/check-openspec.sh` (scenario
@@ -159,7 +159,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 ### Async Code
 - Use `#[tokio::test]` for async tests
 - Prefer explicit error types over `Box<dyn Error>`
-- Use `parking_lot` primitives (`RwLock`, `Mutex`) over std equivalents
+- Use `parking_lot` primitives (`RwLock`, `Mutex`) over std equivalents — in
+  host crates only. Never in a guest crate (`guests/`, `integration/`,
+  `crates/guest`): on wasm `parking_lot`'s contended-lock path panics unless
+  its `nightly` feature is enabled, and even then waits on a thread-local
+  cell. Guests use std's futex locks. Likewise no guest code may keep
+  per-worker state in a `thread_local!`; generation wakes are addressed by
+  region so they never depend on it.
 
 ### Conditional Compilation
 - Use `#[cfg(target_arch = "wasm32")]` for WASM-specific code
