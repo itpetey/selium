@@ -426,6 +426,7 @@ fn spawn_guest(
             grants,
             tenant: tenant.map(str::to_string),
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn guest")

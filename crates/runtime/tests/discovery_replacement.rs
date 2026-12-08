@@ -38,6 +38,7 @@ fn connector_resolvers_converge_on_a_replacement_discovery_listener() {
             state_dir: state.config_dir(),
         })
         .expect("bootstrap original discovery");
+    spine_common::assert_all_pooled(&runtime, &first);
     let original = find(&first, "discovery");
     let original_listener = runtime
         .discovery_listener_shared_id()
@@ -174,6 +175,7 @@ fn identity_domains_converge_on_a_replacement_discovery_listener() {
             state_dir: state.config_dir(),
         })
         .expect("bootstrap original discovery and identity");
+    spine_common::assert_all_pooled(&runtime, &first);
     let original = find(&first, "discovery");
     let identity = find(&first, "identity");
     let original_listener = runtime
@@ -281,6 +283,7 @@ fn probe_with_claims(
                 grants,
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             state_dir: None,

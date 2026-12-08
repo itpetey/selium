@@ -64,8 +64,19 @@ pub struct Poller {
 }
 
 /// Shared inner state for the poller.
+///
+/// # Lock order
+///
+/// `entries` is acquired before `poll`, never the reverse. The event loop
+/// takes `poll` only for the `poll` call itself and releases it before it
+/// touches `entries`, and a registration holds `entries` across both its OS
+/// registration and its entry insert (see [`Poller::register_tcp_stream`]).
 struct PollerInner {
     poll: Mutex<mio::Poll>,
+    /// Registered sources by token. A source is registered with the OS and
+    /// inserted here under one hold of this map: mio readiness is
+    /// edge-triggered, so an edge that is already pending at registration
+    /// must find its entry in place when the event loop takes it.
     entries: Mutex<HashMap<Token, PollerEntry>>,
     next_token: Mutex<usize>,
     generation_advance: Mutex<Option<Arc<GenerationAdvanceFn>>>,
@@ -111,6 +122,14 @@ impl Poller {
     }
 
     /// Registers a TCP stream for inbound read polling.
+    ///
+    /// The entry map is held from the OS registration until the entry is in
+    /// place. Readiness is edge-triggered: a peer's FIN, bytes, or a
+    /// connection already queued when the registration lands raise their only
+    /// edge at that instant, and the event loop takes an edge by removing the
+    /// token's entry. Registered in the other order, the loop could observe
+    /// the token with no entry, drop the edge, and never service the socket
+    /// again. Holding the map makes the loop wait until the entry exists.
     pub fn register_tcp_stream(
         &self,
         stream: StdTcpStream,
@@ -121,12 +140,14 @@ impl Poller {
     ) -> io::Result<()> {
         let mut mio_stream = TcpStream::from_std(stream);
         let token = self.alloc_token();
+        let mut entries = self.inner.entries.lock();
         self.inner
             .poll
             .lock()
             .registry()
             .register(&mut mio_stream, token, Interest::READABLE)?;
-        self.inner.entries.lock().insert(
+        hold_registration_edge();
+        entries.insert(
             token,
             PollerEntry::TcpStream {
                 stream: mio_stream,
@@ -149,17 +170,21 @@ impl Poller {
         accept_fn: AcceptFn,
         running: Arc<AtomicBool>,
     ) -> io::Result<()> {
-        // Register the listener's fd with mio for readability.
+        // Register the listener's fd with mio for readability, and store the
+        // mio wrapper (keeps the registration alive) plus a std clone for
+        // actual accept calls — under one hold of the entry map, so a
+        // connection already queued at registration cannot have its edge
+        // taken before the entry exists (see `register_tcp_stream`).
         let mut mio_listener = TcpListener::from_std(listener.try_clone()?);
         let token = self.alloc_token();
+        let mut entries = self.inner.entries.lock();
         self.inner
             .poll
             .lock()
             .registry()
             .register(&mut mio_listener, token, Interest::READABLE)?;
-        // Store the mio wrapper (keeps the registration alive) plus a std
-        // clone for actual accept calls.
-        self.inner.entries.lock().insert(
+        hold_registration_edge();
+        entries.insert(
             token,
             PollerEntry::TcpListener {
                 _mio_listener: mio_listener,
@@ -181,12 +206,17 @@ impl Poller {
     ) -> io::Result<()> {
         let mut mio_socket = UdpSocket::from_std(socket);
         let token = self.alloc_token();
+        // One hold of the entry map across registration and insert: a
+        // datagram already queued at registration raises its only edge now
+        // (see `register_tcp_stream`).
+        let mut entries = self.inner.entries.lock();
         self.inner
             .poll
             .lock()
             .registry()
             .register(&mut mio_socket, token, Interest::READABLE)?;
-        self.inner.entries.lock().insert(
+        hold_registration_edge();
+        entries.insert(
             token,
             PollerEntry::UdpSocket {
                 socket: mio_socket,
@@ -446,11 +476,19 @@ impl Poller {
                         std::net::SocketAddr::V4(_) => 8,
                         std::net::SocketAddr::V6(_) => 20,
                     };
-                    if !recv_writer
-                        .has_capacity_for_frame((n + address_header) as u64)
-                        .unwrap_or(false)
-                    {
-                        break;
+                    match recv_writer.has_capacity_for_frame((n + address_header) as u64) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(error) => {
+                            // A failed capacity check is not backpressure:
+                            // treating it as "full" would strand the datagram
+                            // in the kernel buffer behind an edge-triggered
+                            // readiness that never re-fires.
+                            eprintln!("UDP capacity check failed: {error}");
+                            running.store(false, Ordering::Relaxed);
+                            finished = true;
+                            break;
+                        }
                     }
                     match socket.recv_from(&mut buf) {
                         Ok((n, addr)) => {
@@ -515,6 +553,25 @@ impl Poller {
         if let Err(e) = result {
             eprintln!("poller deregister failed for token {:?}: {e}", token.0);
         }
+    }
+}
+
+/// Test seam for the registration-edge race. When armed, a registration parks
+/// between its OS registration and its entry insert long enough for the event
+/// loop thread to take the pending edge, which is the interleaving that lost
+/// the edge before the entry map was held across both steps.
+#[cfg(test)]
+static HOLD_REGISTRATION_EDGE: AtomicBool = AtomicBool::new(false);
+
+/// No-op outside the kernel's own unit tests.
+#[cfg(not(test))]
+fn hold_registration_edge() {}
+
+#[cfg(test)]
+fn hold_registration_edge() {
+    use std::time::Duration;
+    if HOLD_REGISTRATION_EDGE.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -597,6 +654,98 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+        poller.shutdown();
+    }
+    /// A FIN that is already pending when its stream is registered is the only
+    /// edge that stream will raise for it. The registration seam forces the
+    /// event loop to take that edge before the entry is inserted, the
+    /// interleaving that dropped it when the entry map was not held across
+    /// the registration.
+    #[test]
+    fn a_fin_pending_at_registration_is_still_observed() {
+        use selium_shm::layout::{self, RingReader};
+
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = StdClient::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        // The peer closes before the stream is registered, so its FIN is
+        // already queued when the registration lands.
+        drop(client);
+        std::thread::sleep(Duration::from_millis(50));
+        server.set_nonblocking(true).expect("nonblocking");
+
+        let backend: Arc<dyn selium_memory::MappingBackend> =
+            Arc::new(selium_memory::PointerBackend::allocate(4096 + 256).expect("allocate ring"));
+        layout::init_ring(backend.as_ref()).expect("initialise ring");
+        layout::store_capacity(backend.as_ref(), 256).expect("store capacity");
+        let writer = RingWriter::open(backend.clone(), 256).expect("writer");
+        writer
+            .increment_writer_count()
+            .expect("inbound writer present");
+        let reader = RingReader::open(backend, 256, false).expect("reader");
+
+        let poller = Poller::new().expect("poller");
+        poller.clone().start_background();
+
+        HOLD_REGISTRATION_EDGE.store(true, Ordering::SeqCst);
+        let registered =
+            poller.register_tcp_stream(server, writer, 7, Arc::new(AtomicBool::new(true)), None);
+        HOLD_REGISTRATION_EDGE.store(false, Ordering::SeqCst);
+        registered.expect("register stream");
+
+        // The poller must still read the queued EOF and withdraw the inbound
+        // writer, exactly as it would for a FIN arriving after registration.
+        let start = Instant::now();
+        while reader.writer_count().ok() != Some(0) {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "the FIN pending at registration was never observed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        poller.shutdown();
+    }
+
+    /// A connection that completed its handshake before the listener was
+    /// registered is already queued at registration, so the listener's only
+    /// edge for it is the one raised by the registration itself.
+    #[test]
+    fn a_connection_pending_at_registration_is_still_accepted() {
+        use std::sync::atomic::AtomicUsize;
+
+        let poller = Poller::new().expect("poller");
+        poller.clone().start_background();
+
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        // The handshake completes without an accept, so the connection is
+        // queued on the listener before it is registered with the poller.
+        let client = StdClient::connect(addr).expect("connect");
+        std::thread::sleep(Duration::from_millis(50));
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_sink = Arc::clone(&accepted);
+        HOLD_REGISTRATION_EDGE.store(true, Ordering::SeqCst);
+        let registered = poller.register_tcp_listener(
+            listener,
+            Box::new(move |_stream| {
+                accepted_sink.fetch_add(1, Ordering::Relaxed);
+            }),
+            Arc::new(AtomicBool::new(true)),
+        );
+        HOLD_REGISTRATION_EDGE.store(false, Ordering::SeqCst);
+        registered.expect("register listener");
+
+        let start = Instant::now();
+        while accepted.load(Ordering::Relaxed) == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "the connection pending at registration was never accepted"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(client);
         poller.shutdown();
     }
 }

@@ -26,7 +26,7 @@
 //! ```sh
 //! RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals \
 //!   -C link-arg=--shared-memory -C link-arg=--max-memory=1073741824" \
-//! cargo +nightly-2026-10-25 build -Zbuild-std=std,panic_abort \
+//! cargo +nightly build -Zbuild-std=std,panic_abort \
 //!   --target wasm32-unknown-unknown -p selium-net-demo \
 //!   --features selium-guest/nightly-wasm-atomics
 //! cargo test -p selium-runtime --test fastpath_wake -- --ignored
@@ -79,32 +79,7 @@ fn fastpath_guest_wakes_drainer_with_zero_kicks() {
         "fresh runtime must start with zero kicks"
     );
 
-    let bootstrapped = runtime
-        .spawn_system_guest(net_demo_descriptor(net_demo_wasm()))
-        .expect("bootstrap atomics net demo guest");
-    let process_id = bootstrapped.process_id;
-
-    // Wait until the guest has bound its listener, then discover the bound
-    // port through the kernel's listener registry.
-    wait_for_log(
-        &runtime,
-        process_id,
-        "net-demo: bound",
-        Duration::from_secs(10),
-    );
-    let addrs = runtime.kernel().network().tcp_listener_addrs();
-    assert!(!addrs.is_empty(), "no listener address registered");
-
-    // Connect to the guest's listener: the poller accepts, creates the
-    // stream region, and the guest attaches to it — where fast-path
-    // detection runs.
-    let mut client = std::net::TcpStream::connect(addrs[0]).expect("connect to guest");
-    wait_for_log(
-        &runtime,
-        process_id,
-        "net-demo: accepted",
-        Duration::from_secs(10),
-    );
+    let (process_id, mut client) = connect_to_net_demo(&runtime);
 
     // The accepted stream region must become fast-path active: every
     // attacher (the guest) is capable. This is the detection assertion — a
@@ -155,7 +130,13 @@ fn fastpath_guest_wakes_drainer_with_zero_kicks() {
         Duration::from_secs(5),
     );
     let mut echo = vec![0_u8; request.len()];
-    client.read_exact(&mut echo).expect("read echo");
+    if let Err(error) = client.read_exact(&mut echo) {
+        panic!(
+            "no echo from the fast-path guest ({error}); the outbound drainer \
+             did not deliver the guest's reply. Guest logs: {:#?}",
+            drain_logs(&runtime, process_id)
+        );
+    }
     assert_eq!(echo, request.to_vec(), "expected the echoed payload");
 
     // The core assertion: guest→host transitions happened (hostcalls,
@@ -202,6 +183,87 @@ fn fastpath_guest_wakes_drainer_with_zero_kicks() {
     runtime.stop_process(process_id).expect("stop process");
 }
 
+/// Task 2.3: a lost outbound-drainer wake must fail as a named socket timeout,
+/// not hang the lane. The fault flag keeps the drainer thread alive but
+/// delivering nothing, which is exactly the observable of a missed wake.
+#[test]
+#[ignore = "requires the net-demo guest built for wasm32-unknown-unknown with the nightly-wasm-atomics feature (see module docs)"]
+fn lost_drainer_wake_fails_as_a_read_timeout() {
+    let runtime = Runtime::default();
+    runtime.inject_outbound_tcp_drain_failure(true);
+    let (process_id, mut client) = connect_to_net_demo(&runtime);
+
+    let request = b"ping";
+    client.write_all(request).expect("write request");
+    client.flush().expect("flush request");
+
+    // The guest reads the request and echoes it, but the disabled drainer
+    // never delivers the reply. The client's read timeout is the diagnostic.
+    let started = Instant::now();
+    let mut echo = [0_u8; 4];
+    let error = match client.read_exact(&mut echo) {
+        Ok(()) => panic!("the drainer was disabled but the echo was delivered"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "a lost drainer wake must surface as a socket timeout, got {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the read must fail promptly, not hang: took {:?}",
+        started.elapsed()
+    );
+
+    runtime.stop_process(process_id).expect("stop process");
+}
+
+/// Boots the atomics net-demo guest and returns its process id plus a client
+/// connected to its listener with bounded socket timeouts, so a reply that
+/// never arrives fails as a diagnostic rather than blocking the lane.
+fn connect_to_net_demo(runtime: &Runtime) -> (u64, std::net::TcpStream) {
+    let bootstrapped = runtime
+        .spawn_system_guest(net_demo_descriptor(net_demo_wasm()))
+        .expect("bootstrap atomics net demo guest");
+    let process_id = bootstrapped.process_id;
+
+    // Wait until the guest has bound its listener, then discover the bound
+    // port through the kernel's listener registry.
+    wait_for_log(
+        runtime,
+        process_id,
+        "net-demo: bound",
+        Duration::from_secs(10),
+    );
+    let addrs = runtime.kernel().network().tcp_listener_addrs();
+    let addr = addrs
+        .first()
+        .copied()
+        .expect("no listener address registered");
+
+    // Connect to the guest's listener: the poller accepts, creates the
+    // stream region, and the guest attaches to it — where fast-path
+    // detection runs.
+    let client = std::net::TcpStream::connect(addr).expect("connect to guest");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set read timeout");
+    client
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .expect("set write timeout");
+    wait_for_log(
+        runtime,
+        process_id,
+        "net-demo: accepted",
+        Duration::from_secs(10),
+    );
+
+    (process_id, client)
+}
+
 fn net_demo_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
     SystemGuestDescriptor {
         name: "net-demo-atomics".to_string(),
@@ -233,6 +295,7 @@ fn net_demo_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         // The test polls the guest log channel itself for phase markers.
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }

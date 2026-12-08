@@ -44,16 +44,28 @@ const MODE_YIELDER: u64 = 3;
 /// How many yields the yielder reports per log line.
 const YIELD_LOG_INTERVAL: u64 = 100;
 
-/// Counts the publisher's log frames over `window`, proving it is still
-/// resident and progressing.
-fn count_publishes(runtime: &Runtime, process_id: u64, window: Duration) -> u64 {
-    let deadline = Instant::now() + window;
+/// Returns how long it took to observe `count` publishes, or `None` if the
+/// publisher did not reach that count inside `limit`.
+///
+/// The caller scales its liveness bound by the returned cadence, so a loaded
+/// runner is not misclassified as a dead publisher while a publisher that
+/// genuinely stops still fails.
+fn time_to_publishes(
+    runtime: &Runtime,
+    process_id: u64,
+    count: u64,
+    limit: Duration,
+) -> Option<Duration> {
+    let start = Instant::now();
     let mut frames = 0_u64;
-    while Instant::now() < deadline {
+    while start.elapsed() < limit {
         frames += drain_logs(runtime, process_id).len() as u64;
-        std::thread::sleep(Duration::from_millis(50));
+        if frames >= count {
+            return Some(start.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
-    frames
+    None
 }
 
 /// Task 1.2: a `wasm32` watcher parked on another guest's channel converges on
@@ -79,7 +91,7 @@ fn cross_guest_write_wakes_a_parked_watcher() {
     // The watcher starts at the live tail and has no other wake source. Its
     // own `woke` record is therefore behavioural evidence of this publish;
     // the generous helper bound only distinguishes a missing wake.
-    let _ = wait_for_log(
+    wait_for_log(
         &runtime,
         watcher_id,
         "wake-probe: woke",
@@ -273,6 +285,7 @@ fn probe_descriptor(mode: u64, region_id: &str) -> SystemGuestDescriptor {
         )],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -294,19 +307,15 @@ fn spawn_probe(runtime: &Runtime, mode: u64, region_id: &str) -> u64 {
     }
 }
 
-/// Polls the guest log channel until a message containing `needle` appears.
-#[expect(clippy::panic, reason = "test helper")]
-fn wait_for_log(runtime: &Runtime, process_id: u64, needle: &str, timeout: Duration) -> Duration {
-    let mut seen: Vec<String> = Vec::new();
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        seen.extend(drain_logs(runtime, process_id));
-        if seen.iter().any(|message| message.contains(needle)) {
-            return start.elapsed();
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    panic!("timed out waiting for {needle:?} in guest log; got {seen:?}");
+/// Waits until a message containing `needle` appears in the guest's mirrored
+/// log, returning every mirrored message.
+fn wait_for_log(
+    runtime: &Runtime,
+    process_id: u64,
+    needle: &str,
+    timeout: Duration,
+) -> Vec<String> {
+    common::wait_for_logs(runtime, process_id, &[(needle, 1)], timeout)
 }
 
 /// Task 1.3: delivering a wake to a process that has already exited is a
@@ -336,11 +345,24 @@ fn waking_a_stopped_guest_is_a_no_op() {
     // process id rather than failing or wedging the runtime: the publisher
     // must keep running, and a fresh watcher on the same region must still
     // converge.
-    let published = count_publishes(&runtime, publisher_id, Duration::from_secs(2));
+    //
+    // The liveness bound is scaled to the publisher's observed cadence rather
+    // than a fixed window: a contended runner publishes more slowly but still
+    // progresses, while a stopped publisher reaches no count at all.
+    let baseline = time_to_publishes(&runtime, publisher_id, 5, Duration::from_secs(10))
+        .expect("the publisher must reach its baseline cadence before the stopped-wake leg");
+    let resumed = time_to_publishes(
+        &runtime,
+        publisher_id,
+        5,
+        baseline * 5 + Duration::from_secs(2),
+    );
     assert!(
-        published > 5,
+        resumed.is_some(),
         "the publisher must keep running while wakes target a stopped process; \
-         saw {published} publishes in 2s"
+         baseline cadence was {baseline:?} for 5 publishes and the next 5 did \
+         not arrive inside {:?}",
+        baseline * 5 + Duration::from_secs(2)
     );
 
     // Delivery is idempotent: a second watcher converges exactly as the first

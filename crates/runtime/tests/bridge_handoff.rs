@@ -54,6 +54,7 @@ fn bootstrap_connector_and_bridge() -> (Runtime, ProcessId, ProcessId) {
                     ],
                     tenant: None,
                     discovery_service: false,
+                    readiness_milestones: Vec::new(),
                     handlers: vec!["sel-quic".to_string()],
                 },
                 SystemGuestDescriptor {
@@ -82,6 +83,7 @@ fn bootstrap_connector_and_bridge() -> (Runtime, ProcessId, ProcessId) {
                     ],
                     tenant: None,
                     discovery_service: false,
+                    readiness_milestones: Vec::new(),
                     handlers: Vec::new(),
                 },
             ],

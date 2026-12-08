@@ -3,9 +3,14 @@
 //! # Execution model
 //!
 //! All executor state lives in shared statics (atomics and mutexes), never
-//! `thread_local!`: on `wasm32-unknown-unknown` TLS statics lower to plain
-//! linear-memory slots that every host thread entering the same instance
-//! would share unsynchronised. Worker identity is passed explicitly — the
+//! in a `thread_local!` that is read as per-worker state on the pooled
+//! build: on the plain `wasm32-unknown-unknown` build (no atomics) TLS
+//! statics lower to plain linear-memory slots that every host thread
+//! entering the same instance would share unsynchronised, and on the pooled
+//! build a per-worker "current task" cell is not something the wake path may
+//! depend on (see below). The one admitted `thread_local!` is the cooperative
+//! reactor's "task being polled", read only on the cooperative build. Worker
+//! identity is passed explicitly — the
 //! worker entry receives a worker id and each worker runs the same executor
 //! loop over the shared task table and run queue, so independent tasks may
 //! advance concurrently on distinct workers.
@@ -35,8 +40,25 @@
 //! park-state store and re-check load pair with the waker's parking-word bump
 //! and state re-load at `SeqCst`, so the race cannot be missed by both sides
 //! at once (the store-buffering litmus). The same word is mirrored into the
-//! ABI mailbox so the host can observe and notify it (see
+//! ABI mailbox as an observability copy: the host neither reads nor writes
+//! it, and delivers wakes through the wake bitmap instead (see
 //! `selium_abi::mailbox`).
+//!
+//! # No per-worker thread-local state on the pooled build
+//!
+//! Executor state lives in shared statics (atomics and mutexes), never in a
+//! `thread_local!` the pooled build reads as per-worker state. The one
+//! `thread_local!` here is the cooperative reactor's "task being polled",
+//! which is sound only because a cooperative guest's polls are serialised;
+//! the pooled build never consults it. That is policy, not engine necessity:
+//! every wasmtiny revision before the pinned `e751615` gave a guest's whole
+//! worker pool one shared `__tls_base`-relative cell, and `e751615` gives
+//! each worker invocation a private TLS block instead — but the SDK does not
+//! rest its correctness on that engine contract (see
+//! [`ambient_task_is_sound`]). Consequently a pooled guest's generation
+//! waits are not attributed to a task through a future adapter's waker, and
+//! do not need to be: the host addresses those wakes by the **region** that
+//! advanced (`wake_bitmap_regions`).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -60,6 +82,107 @@ use crate::{
 };
 
 static EXECUTOR: OnceLock<Executor> = OnceLock::new();
+
+/// One-shot guard for the unattributable-wait warning on the cooperative
+/// build: there a generation wait no task id can be attached to has no host
+/// route (wakes are per-task on the ring carrier), so a cross-guest wake can
+/// never reach it and the wait parks forever. The guest log is its only
+/// diagnostic — but the log channel is a bounded ring and every poll of such
+/// a wait re-registers, so the warning is emitted once per process. On the
+/// pooled build an unattributable wait is expected (see
+/// [`ambient_task_is_sound`]) and is reached by its region instead.
+static UNATTRIBUTABLE_WAIT_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Generation waits keyed by `(region_id, observed_generation)`, each tagged
+/// with the task that registered it when one is recoverable from the waker.
+type GenWaitMap = HashMap<(u64, u64), Vec<(Option<TaskId>, Waker)>>;
+
+thread_local! {
+    // thread-local-policy: cooperative-only — read solely behind
+    // `ambient_task_is_sound`, which is false on the pooled build.
+    //
+    /// The task this reactor pass is polling right now — **cooperative builds
+    /// only**. The executor's own waker carries the task id, but a future
+    /// adapter may wrap it (for example `FuturesUnordered` gives each child
+    /// its own waker), so a generation wait registered from inside such a
+    /// child cannot recover the task from the waker alone. The executor sets
+    /// this around every poll; a cooperative guest's polls are serialised, so
+    /// the slot is never written from two threads at once. It is never
+    /// consulted on the pooled build, by policy (see
+    /// [`ambient_task_is_sound`]).
+    static CURRENT_TASK: std::cell::Cell<Option<TaskId>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether this is the pooled build: a guest module that exports the worker
+/// entry and runs on the engine's worker pool.
+const POOLED_BUILD: bool = cfg!(all(
+    target_arch = "wasm32",
+    feature = "multithreaded",
+    target_feature = "atomics"
+));
+
+/// Whether a per-thread "task being polled" can be read soundly on this
+/// build.
+///
+/// Only the cooperative build qualifies: its polls are serialised, so the
+/// `thread_local!` is never written from two threads at once. The pooled
+/// build never reads it, by policy. On every wasmtiny revision before the
+/// pinned `e751615` a `__tls_base`-relative thread-local was **shared across
+/// every worker of the pool**: read as an "ambient task" it attributed a
+/// wait to whichever task another worker happened to be polling, and once
+/// that task was gone the wake targeted a dead task id and the real waiter
+/// parked forever. `e751615` gives each worker invocation a private TLS
+/// block, but only for a module exporting `__tls_base`, `__wasm_init_tls` and
+/// a nonzero `__tls_size`, and per invocation rather than per thread (a
+/// worker keeps its own only because it parks inside its single
+/// invocation); the SDK does not depend on that. Generation wakes on the
+/// pooled path are therefore addressed by **region** (see
+/// `wake_bitmap_regions`) and never consult the ambient.
+///
+/// Native **test** builds honour the pooled-carrier seam (`platform`) so the
+/// pooled-path regressions model the pooled semantics exactly: no ambient
+/// attribution, region-addressed delivery.
+fn ambient_task_is_sound() -> bool {
+    // The pooled build never qualifies, whatever the host or test seams do.
+    if POOLED_BUILD {
+        return false;
+    }
+    // Native **test** builds honour the pooled-carrier seam (`platform`) so
+    // the pooled-path regressions model the pooled semantics exactly: no
+    // ambient attribution, region-addressed delivery.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    {
+        !crate::platform::pooled_carrier_forced()
+    }
+    #[cfg(not(all(test, not(target_arch = "wasm32"))))]
+    {
+        true
+    }
+}
+
+/// Returns the task this reactor pass is polling, if the build can read it
+/// soundly (see [`ambient_task_is_sound`]); `None` otherwise.
+fn current_task_id() -> Option<TaskId> {
+    if ambient_task_is_sound() {
+        CURRENT_TASK.with(std::cell::Cell::get)
+    } else {
+        None
+    }
+}
+
+/// Marks `task_id` as the task being polled for the duration of this pass,
+/// returning the pass-restore token for [`exit_ambient_task`]. A no-op on
+/// builds without a sound ambient.
+fn enter_ambient_task(task_id: TaskId) -> Option<Option<TaskId>> {
+    ambient_task_is_sound().then(|| CURRENT_TASK.with(|slot| slot.replace(Some(task_id))))
+}
+
+/// Ends the ambient-task span begun by [`enter_ambient_task`].
+fn exit_ambient_task(previous: Option<Option<TaskId>>) {
+    if let Some(previous) = previous {
+        CURRENT_TASK.with(|slot| slot.set(previous));
+    }
+}
 /// Task is parked: not runnable, not being polled.
 const TASK_PARKED: u32 = 0;
 /// Task is claimed by one worker: its future is being polled.
@@ -106,13 +229,22 @@ struct Executor {
     /// multithreaded worker exits with the completion code and the process
     /// tears down.
     poll_owner_done: AtomicBool,
-    /// (region_id, observed_generation) → wakers parked on generation advance.
-    gen_wait_map: Mutex<HashMap<(u64, u64), Vec<Waker>>>,
+    /// (region_id, observed_generation) → wakers parked on generation advance,
+    /// each tagged with the task that registered it (when recoverable). The
+    /// tag lets a host-delivered wake resume a future whose waker is wrapped
+    /// by an adapter (for example a `FuturesUnordered` child).
+    gen_wait_map: Mutex<GenWaitMap>,
     /// Serialises mailbox drains: the ring is single-consumer, so at most one
     /// worker drains at a time.
     mailbox_lock: Mutex<()>,
     /// Number of workers currently inside the executor.
     active_workers: AtomicU32,
+    /// Whether workers park on the shared wake word when idle (a pooled
+    /// guest). Cooperative entries return at stall instead. A yield uses this
+    /// to decide whether to bump the parking word: a pooled yield can race an
+    /// in-flight poll on another worker and must be recoverable; a
+    /// cooperative yield is deferred to the next host poll and must not spin.
+    parks_when_empty: AtomicBool,
 }
 
 /// The executor's waker payload: identifies the task so a wake targets the
@@ -243,7 +375,7 @@ impl Future for YieldNow {
             Poll::Ready(())
         } else {
             self.yielded = true;
-            match task_id_from_waker(cx.waker()) {
+            match task_id_from_waker(cx.waker()).or_else(current_task_id) {
                 // Inside the executor: queue a yield wake. Yields are applied
                 // without counting as forward progress in cooperative mode
                 // (see `apply_yield_queue`), so a spinning `yield_now` loop
@@ -272,6 +404,13 @@ impl Future for YieldNow {
     target_feature = "atomics"
 ))]
 pub fn bootstrap_reactor() -> i32 {
+    // Every guest, including raw-argument entrypoints that never construct a
+    // `Context`, must publish generation advances to the host: a guest-to-guest
+    // ring write that does not send `GenerationAdvance` leaves the peer's
+    // cross-guest `WaitRegister` task parked forever once there is no host
+    // re-poll (multithreaded workers).
+    register_mailbox();
+    install_generation_wait_callbacks();
     let executor = executor();
     {
         let _guard = executor
@@ -488,6 +627,95 @@ pub(crate) fn wake_task(task_id: TaskId) {
     }
 }
 
+/// Wakes every live task whose bucket is set in a drained wake bitmap, and
+/// every generation waiter parked on a region whose bucket is set.
+///
+/// The bitmap is the pooled guest's lossless host→guest wake carrier, and a
+/// worker takes it on each pass. Task wakes (a timer or host-queue
+/// completion, whose task id the guest named) set `task_id`'s bucket;
+/// generation wakes (a peer or the kernel advanced a shared region) set the
+/// advanced `region_id`'s bucket. Either is `id % WAKE_BITS_COUNT`, so the
+/// two address spaces share the bitmap: every set bucket is resolved on both
+/// sides in the same pass, so a collision costs one spurious re-poll and
+/// loses nothing.
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        feature = "multithreaded",
+        target_feature = "atomics"
+    )
+))]
+pub(crate) fn wake_bitmap_tasks(words: &[u32; selium_abi::mailbox::WAKE_BITS_WORDS]) {
+    wake_bitmap_regions(words);
+    let executor = executor();
+    let woken: Vec<TaskId> = {
+        let tasks = executor
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tasks
+            .keys()
+            .copied()
+            .filter(|task_id| {
+                let bucket = selium_abi::mailbox::wake_bucket(*task_id);
+                words
+                    .get(bucket / 32)
+                    .is_some_and(|word| word & (1_u32 << (bucket % 32)) != 0)
+            })
+            .collect()
+    };
+    for task_id in woken {
+        wake_gen_waits_for_task(task_id);
+        wake_task(task_id);
+    }
+}
+
+/// Wakes every generation waiter parked on a region whose bucket is set in a
+/// drained wake bitmap.
+///
+/// Generation advances are **region-addressed** on the pooled path: the host
+/// sets the advanced region's bucket, and each waiter is resumed through the
+/// waker it stored — wrapped by a future adapter or not, tagged with a task
+/// or not. Delivery therefore never depends on naming the parked task, which
+/// the pooled build deliberately does not attempt: a future adapter's waker
+/// carries no task id, and the SDK reads no ambient task to fall back on, by
+/// policy rather than engine necessity (see [`ambient_task_is_sound`]). A
+/// bucket collision wakes a waiter whose region did not move; it re-reads
+/// its ring, finds nothing, and re-parks.
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        feature = "multithreaded",
+        target_feature = "atomics"
+    )
+))]
+fn wake_bitmap_regions(words: &[u32; selium_abi::mailbox::WAKE_BITS_WORDS]) {
+    let mut woken: Vec<Waker> = Vec::new();
+    {
+        let mut map = executor()
+            .gen_wait_map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|(region_id, _generation), waiters| {
+            let bucket = selium_abi::mailbox::region_wake_bucket(*region_id);
+            let set = words
+                .get(bucket / 32)
+                .is_some_and(|word| word & (1_u32 << (bucket % 32)) != 0);
+            if set {
+                woken.extend(waiters.drain(..).map(|(_task_id, waker)| waker));
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for waker in woken {
+        waker.wake();
+    }
+}
+
 /// Runs the shared executor as `worker_id`.
 ///
 /// With `park_when_empty` false (cooperative mode) the loop returns the
@@ -497,7 +725,12 @@ pub(crate) fn wake_task(task_id: TaskId) {
 /// on the shared wake word when idle and only returns once the poll-owner
 /// entrypoint completes (the process-exit signal).
 pub(crate) fn worker_enter(worker_id: u32, park_when_empty: bool) -> i32 {
+    register_mailbox();
+    install_generation_wait_callbacks();
     let executor = executor();
+    executor
+        .parks_when_empty
+        .store(park_when_empty, Ordering::Release);
     executor.active_workers.fetch_add(1, Ordering::Relaxed);
     let code = worker_loop(executor, worker_id, park_when_empty);
     executor.active_workers.fetch_sub(1, Ordering::Relaxed);
@@ -505,14 +738,34 @@ pub(crate) fn worker_enter(worker_id: u32, park_when_empty: bool) -> i32 {
 }
 
 /// Queues a cooperative yield for `task_id` (see [`YieldNow`]).
+///
+/// In a pooled guest the yield also bumps the task's parking word, exactly like
+/// a real wake: `apply_yield_queue` can find the task still `POLLING` on
+/// another worker and drop the `PARKED → QUEUED` transition, but the poller's
+/// post-poll re-check compares the parking word and re-queues the task when it
+/// re-parks. Cooperative entries skip the bump — their yields are deferred to
+/// the next host poll, and bumping would make a spinning `yield_now` peg the
+/// single reactor pass.
 pub(crate) fn yield_task(task_id: TaskId) {
-    if task_id != 0 {
-        executor()
-            .yield_queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back(task_id);
+    if task_id == 0 {
+        return;
     }
+    let executor = executor();
+    if executor.parks_when_empty.load(Ordering::Acquire) {
+        let tasks = executor
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = tasks.get(&task_id) {
+            slot.park_word.fetch_add(1, Ordering::Release);
+            let _ = bump_task_parking_word(task_id);
+        }
+    }
+    executor
+        .yield_queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push_back(task_id);
 }
 
 /// Applies cooperative yields queued during the pass: transitions each
@@ -640,6 +893,7 @@ fn executor() -> &'static Executor {
         gen_wait_map: Mutex::new(HashMap::new()),
         mailbox_lock: Mutex::new(()),
         active_workers: AtomicU32::new(0),
+        parks_when_empty: AtomicBool::new(false),
     })
 }
 
@@ -693,7 +947,9 @@ fn poll_task(executor: &Executor, task_id: TaskId, worker_id: u32, observed_wake
 
     let waker = create_waker(worker_id, task_id);
     let mut context = Context::from_waker(&waker);
+    let previous = enter_ambient_task(task_id);
     let poll = future.as_mut().poll(&mut context);
+    exit_ambient_task(previous);
 
     let mut tasks = executor
         .tasks
@@ -815,30 +1071,92 @@ fn pop_specific(executor: &Executor, task_id: TaskId) -> Option<u32> {
 }
 
 fn register_gen_wait(region_id: u64, observed_generation: u64, waker: &Waker) {
+    // The task is named by the waker when the executor's own waker reaches
+    // this deep; a future adapter may wrap it, in which case only a build
+    // with a sound ambient task (cooperative) can recover the task from the
+    // pass. The pooled build cannot — see `ambient_task_is_sound` — and
+    // does not need to: its generation wakes are addressed by region.
+    let task_id = task_id_from_waker(waker).or_else(current_task_id);
     let executor = executor();
-    // Register with the guest's own gen-wait map (for guest-writable rings).
-    executor
-        .gen_wait_map
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry((region_id, observed_generation))
-        .or_default()
-        .push(waker.clone());
+    // Register with the guest's own gen-wait map (for guest-writable rings
+    // and for the region-addressed host wakes of the pooled build).
+    {
+        let mut waiters = executor
+            .gen_wait_map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = waiters.entry((region_id, observed_generation)).or_default();
+        // One waker per task per (region, generation): an executor waker is
+        // recreated on every poll, so matching its task id removes the stale
+        // clone. A wrapped waker has no recoverable task id, so it is
+        // matched by identity instead: `will_wake` identifies the same child
+        // across re-registrations **when the adapter hands out a waker whose
+        // data pointer is stable across polls** (a `FuturesUnordered` child
+        // is, because its waker is the child's own task arc). An adapter
+        // that builds a fresh waker on every poll defeats the match and
+        // grows this entry by one per spurious re-poll until the next wake
+        // drains the whole entry — bounded by the re-polls between wakes,
+        // not by design. Adapters on the pooled path must therefore keep a
+        // stable child waker.
+        entry.retain(|(existing_task, existing)| {
+            let same_task = match (existing_task, task_id) {
+                (Some(existing), Some(current)) => *existing == current,
+                _ => false,
+            };
+            !same_task && !existing.will_wake(waker)
+        });
+        entry.push((task_id, waker.clone()));
+    }
 
-    // Notify the host that this guest task is parked on a host-writable
-    // ring so the host can wake us when it advances the generation.
-    // If the region is guest-writable, the WaitRegister is harmless
-    // (the host will never advance it, so no wake comes from this path).
-    if let Some(task_id) = task_id_from_waker(waker) {
-        // Best-effort: if the hostcall fails, the gen-wait map still holds
-        // the waker, and the backstop wake path may still fire.
-        drop(hostcall_ready_with_task(
-            HostcallRequest::WaitRegister {
-                region_id,
-                generation: observed_generation,
-            },
-            task_id,
-        ));
+    // Notify the host that this guest waits on the ring so it can wake us
+    // when the generation advances. If the region is guest-writable, the
+    // WaitRegister is harmless (the host will never advance it).
+    //
+    // The task named here is the one recovered from the waker. On the pooled
+    // build it is only a label: delivery there is region-addressed and
+    // reaches the waiter through the waker stored above, so an
+    // unattributable wait — a future adapter's waker, with no sound ambient
+    // task to fall back on — still registers, naming task 0, and is woken
+    // like any other. On the cooperative build wakes are per-task on the
+    // ring, so a wait without a task has no route there.
+    match task_id {
+        Some(task_id) => register_wait_with_host(region_id, observed_generation, task_id),
+        None if !ambient_task_is_sound() => {
+            register_wait_with_host(region_id, observed_generation, 0);
+        }
+        None => {
+            // Neither the waker nor the reactor pass could name a task, and
+            // this build's wakes are per-task: a cross-guest wake for this
+            // wait has no route and it can never be woken from the host. A
+            // guest-writable ring still wakes it locally, so this is a
+            // warning, not an abort — but it must be visible: without it the
+            // wait simply parks forever with no diagnostic anywhere.
+            if !UNATTRIBUTABLE_WAIT_WARNED.swap(true, Ordering::Relaxed) {
+                crate::warn!(
+                    "generation wait on region {region_id} generation \
+                     {observed_generation} has no attributable task; a \
+                     cross-guest wake has no route to it"
+                );
+            }
+        }
+    }
+}
+
+/// Sends the host a task's generation-wait registration for `region_id`.
+/// A failed registration means the host will not signal the guest when the
+/// region advances; surface it instead of dropping the error silently.
+fn register_wait_with_host(region_id: u64, observed_generation: u64, task_id: TaskId) {
+    if let Err(error) = hostcall_ready_with_task(
+        HostcallRequest::WaitRegister {
+            region_id,
+            generation: observed_generation,
+        },
+        task_id,
+    ) {
+        crate::warn!(
+            "WaitRegister failed for task {task_id} on region {region_id} \
+             generation {observed_generation}: {error}"
+        );
     }
 }
 
@@ -900,6 +1218,42 @@ where
     JoinHandle { state }
 }
 
+/// Wakes every generation wait attributed to `task_id`.
+///
+/// A host-delivered wake names only the task (the mailbox/bitmap carrier has
+/// no region or waker), so the guest must also release the futures that parked
+/// on a generation. Their wakers may be wrapped by an adapter (for example a
+/// `FuturesUnordered` child); waking only the task would not re-poll them.
+/// Waking every wait of the task is safe: a spurious wake re-checks and
+/// re-registers.
+pub(crate) fn wake_gen_waits_for_task(task_id: TaskId) {
+    if task_id == 0 {
+        return;
+    }
+    let executor = executor();
+    let mut found = Vec::new();
+    {
+        let mut map = executor
+            .gen_wait_map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|key, entry| {
+            entry.retain(|(registered, waker)| {
+                if *registered == Some(task_id) {
+                    found.push((*key, waker.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            !entry.is_empty()
+        });
+    }
+    for (_key, waker) in found {
+        waker.wake();
+    }
+}
+
 fn wake_gen_waiters(region_id: u64, new_generation: u64) {
     let executor = executor();
     let mut map = executor
@@ -914,7 +1268,7 @@ fn wake_gen_waiters(region_id: u64, new_generation: u64) {
         .collect();
     for key in to_wake {
         if let Some(wakers) = map.remove(&key) {
-            for waker in wakers {
+            for (_task_id, waker) in wakers {
                 waker.wake();
             }
         }
@@ -1016,6 +1370,11 @@ fn worker_loop(executor: &Executor, worker_id: u32, park_when_empty: bool) -> i3
 mod tests {
     use super::*;
 
+    use crate::platform::{
+        deliver_host_region_wake_for_test, deliver_host_wake_for_test, reset_mailbox_for_test,
+        use_pooled_mailbox_for_test,
+    };
+
     /// Serialises reactor tests: the executor is a process-global static, so
     /// tests that drive it must not run concurrently (they would share the
     /// task table and run queue).
@@ -1047,6 +1406,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         executor().poll_owner_done.store(false, Ordering::Release);
+        executor().parks_when_empty.store(false, Ordering::Release);
         executor()
             .gen_wait_map
             .lock()
@@ -1597,6 +1957,68 @@ mod tests {
         }
     }
 
+    /// The pooled wake carrier is a bitmap: a burst of wakes for more tasks
+    /// than the legacy ring held must resume every parked task.
+    // scenario: guest-worker-pool/cross-guest-wakes-reach-worker-pooled-tasks/a-wake-burst-is-not-lost
+    #[test]
+    fn wake_bitmap_wakes_more_tasks_than_the_legacy_ring_held() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_executor();
+
+        let flags: Vec<Arc<AtomicBool>> = (0..40)
+            .map(|_| {
+                let flag = Arc::new(AtomicBool::new(false));
+                let observed = Arc::clone(&flag);
+                spawn(async move {
+                    std::future::poll_fn(|_cx| {
+                        if observed.load(Ordering::Acquire) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                });
+                flag
+            })
+            .collect();
+
+        // First pass polls every task to its park.
+        poll_reactor();
+
+        let task_ids: Vec<TaskId> = executor()
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(task_ids.len(), 40, "every spawned task must be parked");
+
+        let mut words = [0_u32; selium_abi::mailbox::WAKE_BITS_WORDS];
+        for task_id in &task_ids {
+            let bucket = selium_abi::mailbox::wake_bucket(*task_id);
+            words[bucket / 32] |= 1_u32 << (bucket % 32);
+        }
+        for flag in &flags {
+            flag.store(true, Ordering::Release);
+        }
+
+        wake_bitmap_tasks(&words);
+        poll_reactor();
+
+        assert!(
+            executor()
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "every bit set in the wake bitmap must resume its task"
+        );
+    }
+
     /// Task 2.2: the lost-wakeup stress test. Worker threads run a shared
     /// executor while producer threads wake consumers that race in-flight
     /// polls. The scenario runs ≥10 consecutive times; any lost wake fails
@@ -1818,5 +2240,584 @@ mod tests {
             resumed.load(Ordering::Acquire),
             "the parked task must resume on its worker after the notify"
         );
+    }
+
+    // --- Pooled cross-guest wake regressions --------------------------------
+    //
+    // These drive the REAL pooled wake path natively: the mailbox on the
+    // lossless wake-bitmap carrier (the test seam in `platform`, which also
+    // withholds the cooperative build's ambient-task attribution so the
+    // pooled semantics are modelled exactly), workers parking on the shared
+    // wake word, the generation-wait callbacks, and a `FuturesUnordered`-
+    // shaped wrapped child whose waker carries no task id. The test thread
+    // plays the *host*: it moves the writer's shared-memory bytes (a
+    // cross-guest write is just bytes and a generation-word bump to the
+    // reading process — the writer's publish callbacks live in the writer's
+    // own process and never fire here) and then delivers the wake exactly as
+    // the runtime's pooled `wake_pooled_region` does: set the **region's**
+    // bitmap bucket, bump the wake word, notify. No task is ever named.
+
+    /// Installs the heap region provider once for the wake regressions
+    /// (`Channel::create` allocates its region through it).
+    static HEAP_PROVIDER: std::sync::Once = std::sync::Once::new();
+
+    fn install_heap_provider() {
+        HEAP_PROVIDER.call_once(|| {
+            drop(selium_memory::set_region_provider(Box::new(
+                selium_memory::HeapRegionProvider::new(),
+            )));
+        });
+    }
+
+    /// A foreign-vtable waker that forwards wakes to an inner waker: the
+    /// `FuturesUnordered`-child condition. The executor cannot recover a task
+    /// id from it.
+    struct ForwardingWake(std::sync::Mutex<Waker>);
+
+    impl std::task::Wake for ForwardingWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .wake_by_ref();
+        }
+    }
+
+    /// A forwarding child waker built around `parent`, with a vtable the
+    /// executor does not recognise.
+    fn forwarding_waker(parent: &Waker) -> Waker {
+        Waker::from(Arc::new(ForwardingWake(std::sync::Mutex::new(
+            parent.clone(),
+        ))))
+    }
+
+    /// A `FuturesUnordered`-child analogue: polls the real framed read with a
+    /// wrapped waker, so the generation wait it parks on carries no task id
+    /// — on the pooled build there is no sound ambient task to recover one
+    /// from, so the wait is registered unattributed and must be reached by
+    /// its region. Counts its own polls so a test can await its states
+    /// deterministically.
+    struct WrappedReader {
+        read: selium_wire::framed::FramedRead<selium_shm::ShmTransport>,
+        polls: Arc<AtomicU32>,
+        label: &'static str,
+    }
+
+    impl std::future::Future for WrappedReader {
+        type Output = Vec<u8>;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let this = self.get_mut();
+            this.polls.fetch_add(1, Ordering::Release);
+            // The adapter wraps the parent's waker: a real adapter (for
+            // example `FuturesUnordered`) hands each child its own waker, so
+            // the wait registration cannot recover the task id from it.
+            let child_waker = forwarding_waker(cx.waker());
+            let mut child_cx = Context::from_waker(&child_waker);
+            let label = this.label;
+            let mut read = std::pin::pin!(this.read.read_frame_async());
+            match read.as_mut().poll(&mut child_cx) {
+                Poll::Ready(Ok((payload, _tag, _flags))) => Poll::Ready(payload),
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(error)) => panic!("wrapped read ({label}) failed: {error}"),
+            }
+        }
+    }
+
+    /// Two wrapped children of one task, both polled on every wake — the
+    /// pipelined-connector shape. Completes only when both have completed; a
+    /// child that completes in an earlier poll than its sibling keeps its
+    /// payload until the pair completes. `a_done` signals the first child's
+    /// completion so a test can observe the sibling's fate independently of
+    /// the pair's completion.
+    struct TwoChildren {
+        a: Option<WrappedReader>,
+        b: Option<WrappedReader>,
+        a_done: Arc<AtomicBool>,
+        a_payload: Option<Vec<u8>>,
+        b_payload: Option<Vec<u8>>,
+    }
+
+    impl std::future::Future for TwoChildren {
+        type Output = (Vec<u8>, Vec<u8>);
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let this = self.get_mut();
+            if let Some(child) = this.a.as_mut()
+                && let Poll::Ready(payload) = Pin::new(child).poll(cx)
+            {
+                this.a_payload = Some(payload);
+                this.a = None;
+                this.a_done.store(true, Ordering::Release);
+            }
+            if let Some(child) = this.b.as_mut()
+                && let Poll::Ready(payload) = Pin::new(child).poll(cx)
+            {
+                this.b_payload = Some(payload);
+                this.b = None;
+            }
+            if this.a_payload.is_some() && this.b_payload.is_some() {
+                let a = this.a_payload.take().expect("a payload present");
+                let b = this.b_payload.take().expect("b payload present");
+                Poll::Ready((a, b))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    /// The two-children scenario's shared completion slot.
+    type PairCompleted = Arc<Mutex<Option<(Vec<u8>, Vec<u8>)>>>;
+
+    /// Writes a frame into `channel` exactly as a writer in *another process*
+    /// appears to this process: the ring bytes and the generation-word bump
+    /// through the raw layout primitive, with none of the writer-side publish
+    /// callbacks (they would fire this process's own wake path and mask the
+    /// host-delivered wake this regression exists to prove).
+    fn write_frame_cross_guest(channel: &selium_shm::Channel, payload: &[u8]) {
+        let ring = channel.ring();
+        let required = selium_memory::FrameHeader::ENCODED_SIZE as u64 + payload.len() as u64;
+        let position = ring.reserve(required).expect("reserve ring space");
+        selium_shm::layout::write_frame_at(
+            ring.region().mapping().backend(),
+            position,
+            payload,
+            0,
+            0,
+            ring.capacity(),
+            ring.mask(),
+        )
+        .expect("cross-guest frame write");
+    }
+
+    /// Creates a Park-backpressure channel and a framed read over it whose
+    /// reader starts at the live tail — the wake-probe watcher shape: it can
+    /// only be woken by a frame written *after* the reader attached.
+    fn live_tail_read() -> (
+        selium_shm::Channel,
+        selium_wire::framed::FramedRead<selium_shm::ShmTransport>,
+    ) {
+        let channel = selium_shm::Channel::create(4096, selium_shm::ChannelBackpressure::Park)
+            .expect("create channel");
+        let transport =
+            selium_shm::ShmTransport::new(&channel, &channel).expect("create transport");
+        let read = selium_wire::framed::FramedRead::new(transport);
+        (channel, read)
+    }
+
+    /// Returns whether the guest's generation-wait map holds a waiter on
+    /// `region_id` whose stored waker carries no task id — the registration
+    /// shape a pooled guest produces through a future adapter.
+    fn unattributed_wait_on(region_id: u64) -> bool {
+        executor()
+            .gen_wait_map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|((wait_region, _generation), waiters)| {
+                *wait_region == region_id && waiters.iter().any(|(tag, _)| tag.is_none())
+            })
+    }
+
+    /// Returns whether the guest's generation-wait map holds any waiter on
+    /// `region_id`.
+    fn wait_on(region_id: u64) -> bool {
+        executor()
+            .gen_wait_map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .any(|(wait_region, _generation)| *wait_region == region_id)
+    }
+
+    /// Restores the cooperative carrier when dropped, so a failing pooled
+    /// scenario cannot leave the suite's mailbox pooled for the tests that
+    /// follow it.
+    struct PooledCarrierGuard;
+
+    impl Drop for PooledCarrierGuard {
+        fn drop(&mut self) {
+            use_pooled_mailbox_for_test(false);
+        }
+    }
+
+    /// Prepares a pooled-wake scenario: clean executor and mailbox, heap
+    /// regions, and the mailbox on the pooled bitmap carrier. Holds the
+    /// suite's executor and mailbox locks for the scenario's whole duration —
+    /// both are process-global statics — and restores the cooperative carrier
+    /// on drop, including on a panic.
+    fn pooled_scenario() -> (
+        std::sync::MutexGuard<'static, ()>,
+        std::sync::MutexGuard<'static, ()>,
+        PooledCarrierGuard,
+    ) {
+        let executor_guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mailbox_guard = crate::platform::lock_mailbox_for_test();
+        reset_executor();
+        reset_mailbox_for_test();
+        use_pooled_mailbox_for_test(true);
+        install_heap_provider();
+        (executor_guard, mailbox_guard, PooledCarrierGuard)
+    }
+
+    /// Runs two pooled workers for the duration of `body`, parking on the
+    /// shared wake word exactly as a pooled guest's pool does. A failing
+    /// `body` still stops the pool first — the workers only observe the
+    /// process-exit signal, so an unstopped pool would otherwise hang the
+    /// scope's join and bury the test's own failure message.
+    fn with_pooled_workers(body: impl FnOnce()) {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                worker_enter(0, true);
+            });
+            scope.spawn(|| {
+                worker_enter(1, true);
+            });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+            stop_workers();
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
+        });
+    }
+
+    /// Spawns a parent task hosting one wrapped child that reads `read` to
+    /// completion, recording the payload in `completed`.
+    fn spawn_wrapped_reader(
+        read: selium_wire::framed::FramedRead<selium_shm::ShmTransport>,
+        polls: Arc<AtomicU32>,
+        label: &'static str,
+        completed: &Arc<Mutex<Option<Vec<u8>>>>,
+    ) {
+        let completed = Arc::clone(completed);
+        spawn(async move {
+            let payload = WrappedReader { read, polls, label }.await;
+            *completed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(payload);
+        });
+    }
+
+    /// The task-addressed carrier on the pooled path: a timer or host-queue
+    /// completion names the task in its hostcall, and the host sets that
+    /// task's bucket. A parked task with the executor's own waker (a
+    /// recoverable id) is resumed by exactly that wake, through the same
+    /// bitmap drain as region wakes.
+    #[test]
+    fn a_task_addressed_wake_resumes_the_named_pooled_task() {
+        let _scenario = pooled_scenario();
+
+        let parked_task: Arc<Mutex<Option<TaskId>>> = Arc::new(Mutex::new(None));
+        let resumed = Arc::new(AtomicBool::new(false));
+        {
+            let parked_task = Arc::clone(&parked_task);
+            let resumed = Arc::clone(&resumed);
+            spawn(std::future::poll_fn(move |cx| {
+                let mut parked = parked_task
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match *parked {
+                    None => {
+                        // The executor's own waker reaches this future
+                        // directly, so the task names itself to the host.
+                        *parked = task_id_from_waker(cx.waker());
+                        assert!(
+                            parked.is_some(),
+                            "a directly-polled future runs under an executor waker"
+                        );
+                        Poll::Pending
+                    }
+                    Some(_) => {
+                        resumed.store(true, Ordering::Release);
+                        Poll::Ready(())
+                    }
+                }
+            }));
+        }
+
+        with_pooled_workers(|| {
+            wait_until(
+                || {
+                    parked_task
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_some()
+                },
+                "the task to park and record its id",
+            );
+            let task_id = parked_task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .expect("task id recorded");
+            deliver_host_wake_for_test(task_id);
+            wait_until(
+                || resumed.load(Ordering::Acquire),
+                "the named task to resume after its task-addressed wake",
+            );
+        });
+
+        assert!(
+            resumed.load(Ordering::Acquire),
+            "a task-addressed wake must resume the task it names"
+        );
+    }
+
+    /// The wrapped-waker / region-addressed regression: a child future (the
+    /// connector's pump shape) parks on a generation wait through a wrapped
+    /// waker, so its registration names no task; a cross-guest write plus a
+    /// host-delivered **region** wake must resume it. Every step is
+    /// event-driven; the bound only distinguishes a wake that never lands.
+    // scenario: channel-wake-wait/cross-process-wait-registration/a-waiter-the-guest-cannot-attribute-is-still-reached
+    // scenario: guest-worker-pool/wake-delivery-by-notify/a-generation-wake-reaches-a-waiter-whose-task-is-not-named
+    #[test]
+    fn region_wake_resumes_an_unattributed_child_parked_on_a_generation_wait() {
+        let _scenario = pooled_scenario();
+
+        let (channel, read) = live_tail_read();
+        let region_id = channel.region_id();
+        let completed: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        spawn_wrapped_reader(read, Arc::new(AtomicU32::new(0)), "single", &completed);
+
+        with_pooled_workers(|| {
+            wait_until(
+                || unattributed_wait_on(region_id),
+                "the wrapped child's generation wait to be registered without a task id",
+            );
+
+            // The cross-guest write: bytes and the generation-word bump, no
+            // writer-side publish in this process.
+            write_frame_cross_guest(&channel, b"reply");
+            // The host wake, exactly as the runtime's pooled
+            // `wake_pooled_region` delivers it: the region's bucket, a
+            // wake-word bump, one notify. No task is named.
+            deliver_host_region_wake_for_test(region_id);
+
+            wait_until(
+                || {
+                    completed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_some()
+                },
+                "the unattributed child to resume after the region wake",
+            );
+        });
+
+        assert_eq!(
+            completed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("the child completed"),
+            b"reply",
+            "the resumed child must read the cross-guest frame"
+        );
+    }
+
+    /// A spurious region wake (some ring of a session whose request and
+    /// reply rings share one parent region id advanced without data for this
+    /// reader) must leave the re-parked child's wait deliverable: the child
+    /// re-registers, and the next cross-guest write plus region wake resumes
+    /// it.
+    #[test]
+    fn a_spurious_region_wake_then_a_cross_guest_write_still_resumes_the_child() {
+        let _scenario = pooled_scenario();
+
+        let (channel, read) = live_tail_read();
+        let region_id = channel.region_id();
+        let polls: Arc<AtomicU32> = Arc::new(AtomicU32::new(0));
+        let completed: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        spawn_wrapped_reader(read, Arc::clone(&polls), "spurious", &completed);
+
+        with_pooled_workers(|| {
+            wait_until(
+                || unattributed_wait_on(region_id),
+                "the wrapped child's generation wait to be registered",
+            );
+
+            // Spurious wake first: no data, so the child re-parks and
+            // re-registers (its second poll).
+            let polls_before = polls.load(Ordering::Acquire);
+            deliver_host_region_wake_for_test(region_id);
+            wait_until(
+                || polls.load(Ordering::Acquire) > polls_before,
+                "the spurious wake to re-poll the child",
+            );
+            wait_until(
+                || unattributed_wait_on(region_id),
+                "the re-parked child's fresh wait to be registered",
+            );
+
+            // Now the real data arrives from the peer guest, and the host
+            // delivers the advance's wake.
+            write_frame_cross_guest(&channel, b"late-reply");
+            deliver_host_region_wake_for_test(region_id);
+
+            wait_until(
+                || {
+                    completed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_some()
+                },
+                "the child to resume after the second (real) wake",
+            );
+        });
+
+        assert_eq!(
+            completed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("the child completed"),
+            b"late-reply"
+        );
+    }
+
+    /// Two wrapped children of one task wait on distinct session regions (the
+    /// pipelined-connector shape). A region wake for one child must resume
+    /// that child without stranding the sibling: the sibling re-registers its
+    /// own wait, and its own region's write plus wake completes it.
+    #[test]
+    fn a_region_wake_for_one_child_does_not_strand_the_sibling_wait() {
+        let _scenario = pooled_scenario();
+
+        let (channel_a, read_a) = live_tail_read();
+        let (channel_b, read_b) = live_tail_read();
+        let (region_a, region_b) = (channel_a.region_id(), channel_b.region_id());
+        let a_done: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        let b_polls: Arc<AtomicU32> = Arc::new(AtomicU32::new(0));
+        let completed: PairCompleted = Arc::new(Mutex::new(None));
+        {
+            let a_done = Arc::clone(&a_done);
+            let b_polls = Arc::clone(&b_polls);
+            let completed = Arc::clone(&completed);
+            spawn(async move {
+                // The dispatch-loop shape: both pumps are children of ONE
+                // task, each polled with its own wrapped waker on every wake
+                // of the parent — never awaited sequentially, or the second
+                // child's wait would not exist while the first is parked.
+                let payloads = TwoChildren {
+                    a: Some(WrappedReader {
+                        read: read_a,
+                        polls: Arc::new(AtomicU32::new(0)),
+                        label: "child-a",
+                    }),
+                    b: Some(WrappedReader {
+                        read: read_b,
+                        polls: b_polls,
+                        label: "child-b",
+                    }),
+                    a_done,
+                    a_payload: None,
+                    b_payload: None,
+                }
+                .await;
+                *completed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(payloads);
+            });
+        }
+
+        with_pooled_workers(|| {
+            wait_until(
+                || unattributed_wait_on(region_a) && unattributed_wait_on(region_b),
+                "both wrapped children's generation waits to be registered",
+            );
+
+            // Child A's region advances: write and deliver the region wake.
+            write_frame_cross_guest(&channel_a, b"reply-a");
+            deliver_host_region_wake_for_test(region_a);
+            wait_until(
+                || a_done.load(Ordering::Acquire),
+                "child A to complete through the region wake",
+            );
+
+            // Child B must still be parked and deliverable: it re-parks after
+            // the spurious re-poll of A's wake, so its wait exists again
+            // before its own region advances.
+            wait_until(
+                || b_polls.load(Ordering::Acquire) > 1,
+                "child B to be re-polled by A's wake",
+            );
+            wait_until(
+                || unattributed_wait_on(region_b),
+                "child B's re-registered wait to be present",
+            );
+            write_frame_cross_guest(&channel_b, b"reply-b");
+            deliver_host_region_wake_for_test(region_b);
+            wait_until(
+                || {
+                    completed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_some()
+                },
+                "child B to complete through its own region's wake",
+            );
+        });
+
+        let (payload_a, payload_b) = completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("both children completed");
+        assert_eq!(payload_a, b"reply-a");
+        assert_eq!(payload_b, b"reply-b");
+    }
+
+    /// The lossless-carrier stress: repeated cross-guest writes with
+    /// region-addressed wakes, racing the child's park and re-park windows on
+    /// real worker threads. Every iteration must complete without any sleep
+    /// or retry — a lost wake fails the run by never completing.
+    // scenario: guest-worker-pool/cross-guest-wakes-reach-worker-pooled-tasks/a-wake-burst-is-not-lost
+    #[test]
+    fn repeated_region_wakes_are_never_lost() {
+        const ITERATIONS: usize = 200;
+        let _scenario = pooled_scenario();
+
+        with_pooled_workers(|| {
+            for iteration in 0..ITERATIONS {
+                let (channel, read) = live_tail_read();
+                let region_id = channel.region_id();
+                let completed: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+                spawn_wrapped_reader(read, Arc::new(AtomicU32::new(0)), "stress", &completed);
+
+                wait_until(|| wait_on(region_id), "the child's wait to be registered");
+
+                // Half the iterations deliver the wake before the write (the
+                // spurious shape) and then the write plus a second wake; the
+                // rest write first. Both orders must converge.
+                if iteration % 2 == 0 {
+                    deliver_host_region_wake_for_test(region_id);
+                }
+                write_frame_cross_guest(&channel, b"tick");
+                deliver_host_region_wake_for_test(region_id);
+
+                wait_until(
+                    || {
+                        completed
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_some()
+                    },
+                    &format!("iteration {iteration}: the region wake to resume the child"),
+                );
+                assert_eq!(
+                    completed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                        .expect("the child completed"),
+                    b"tick"
+                );
+            }
+        });
     }
 }

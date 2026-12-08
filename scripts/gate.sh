@@ -7,29 +7,34 @@
 #   1. cargo fmt --all --check
 #   2. cargo check --workspace --all-targets
 #   3. cargo clippy --workspace --all-targets -- -D warnings
-#   4. cargo test --workspace --all-targets
-#   5. cargo test --workspace --doc
-#   6. scripts/build-all.sh            (every wasm prerequisite, including the
-#                                       nightly atomics net-demo and mt-demo)
-#   7. the atomics module's shared-memory declaration
-#   8. scripts/check-wasm-patches.sh
-#   9. scripts/check-engine-boundary.sh (no wasm parser or platform wait-word
+#   4. scripts/watchdog.sh --self-test   (the per-test watchdog itself)
+#   5. cargo test --workspace --all-targets      (watchdog-bounded)
+#   6. cargo test --workspace --doc              (watchdog-bounded)
+#   7. scripts/build-all.sh            (every wasm prerequisite, including the
+#                                       nightly atomics fixtures and the
+#                                       pooled system guests)
+#   8. the atomics module's shared-memory declaration
+#   9. scripts/check-wasm-patches.sh
+#  10. scripts/check-engine-boundary.sh (no wasm parser or platform wait-word
 #                                       syscall reintroduced downstream)
-#  10. scripts/check-traceability.sh   (spec scenario -> test/waiver, including
+#  11. scripts/check-traceability.sh   (spec scenario -> test/waiver, including
 #                                       every unparked change's delta)
-#  11. scripts/check-openspec.sh       (strict deltas, no stale paths)
-#  12. scripts/publish.sh --self-test + scripts/smoke-artifact.sh (release tooling)
-#  13. stage-2 wait-word conformance    (Linux only; the module is cfg'd away
-#                                       elsewhere)
-#  14. scripts/flake-check.sh          (the full ignored pack, retried:
+#  12. scripts/check-openspec.sh       (strict deltas, no stale paths)
+#  13. scripts/publish.sh --self-test + scripts/smoke-artifact.sh (release tooling)
+#  14. stage-2 wait-word conformance    (Linux only; the module is cfg'd away
+#                                       elsewhere; watchdog-bounded)
+#  15. scripts/flake-check.sh          (the full ignored pack, retried:
 #                                       every `#[ignore]`d spine plus the
 #                                       failure-injection binaries
 #                                       `failure_*`; the soak and crash lanes
-#                                       are excluded here and run under --soak)
-#  15. the known-unknowns register, printed alongside the result
+#                                       are excluded here and run under --soak;
+#                                       each run is watchdog-bounded)
+#  16. the known-unknowns register, printed alongside the result
 #
 # Every step runs even when an earlier one fails, and the exit status is
-# non-zero if any step failed, so one run reports every regression it can. The
+# non-zero if any step failed, so one run reports every regression it can. Every
+# test step is wrapped in scripts/watchdog.sh: a hung test is stopped and named,
+# and the lane still reaches the remaining steps and the result summary. The
 # soak and crash-consistency lanes are too slow for every push: they run under
 # `--soak` (the scheduled CI lane) and are skipped here otherwise.
 #
@@ -53,6 +58,11 @@
 #   GATE_IN_CONTAINER set by the re-exec; do not set by hand
 #   GATE_NATIVE      1 is the same as --native
 #   CARGO_TARGET_DIR forwarded into the container run
+#   GATE_WATCHDOG_*  per-step watchdog budgets in seconds (tests, doc tests,
+#                    stage-2, soak, ignored pack); a hung test is stopped and
+#                    reported by name without losing later steps. The ignored
+#                    pack's budget defaults to a repeat-count-scaled bound;
+#                    export GATE_WATCHDOG_PACK to pin it instead
 
 set -uo pipefail
 
@@ -66,6 +76,17 @@ LIST=0
 NATIVE=0
 REPEAT="${GATE_REPEAT:-1}"
 [ "${GATE_NATIVE:-0}" = "1" ] && NATIVE=1
+
+# Per-invocation watchdog budgets (seconds). Every test step is bounded so a
+# hung test fails its step by name while the remaining steps and the result
+# summary still run. The budgets are generous lane-level backstops: they sit
+# above the slowest observed pass and below the CI job kill. The ignored pack's
+# budget is computed after the repeat count is known (below the argument
+# parsing), because it scales with it.
+GATE_WATCHDOG_TESTS="${GATE_WATCHDOG_TESTS:-3600}"
+GATE_WATCHDOG_DOC_TESTS="${GATE_WATCHDOG_DOC_TESTS:-1800}"
+GATE_WATCHDOG_STAGE2="${GATE_WATCHDOG_STAGE2:-2400}"
+GATE_WATCHDOG_SOAK="${GATE_WATCHDOG_SOAK:-7200}"
 
 # The original arguments are forwarded verbatim into the container re-exec
 # below; the parsing loop consumes its own copies.
@@ -87,7 +108,7 @@ while [ $# -gt 0 ]; do
     --native) NATIVE=1 ;;
     --list) LIST=1 ;;
     -h | --help)
-      sed -n '2,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,62p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -97,6 +118,31 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+# The repeat count is load-bearing here, so it must be validated before the
+# arithmetic below runs.
+if ! printf '%s' "$REPEAT" | grep -Eq '^[1-9][0-9]*$'; then
+  echo "gate.sh: --repeat must be a positive integer, got '$REPEAT'" >&2
+  exit 2
+fi
+
+# ---------------------------------------------------------------------------
+# The ignored-pack outer watchdog budget.
+# ---------------------------------------------------------------------------
+# Each inner pack run is bounded by flake-check.sh's own FLAKE_PACK_WATCHDOG
+# (3600s by default), and the whole flake-check invocation — every run, plus
+# the default run's failed-test retries and the flake summary — is bounded by
+# this outer budget. A fixed outer budget is exceeded once the pack runs are
+# repeated (--repeat / GATE_REPEAT), which would kill flake-check before its
+# result summary: the property the watchdog requirement exists to protect. The
+# outer budget therefore scales with the repeat count: one inner-run budget
+# per run, one extra run's worth to cover the default run's retries, plus a
+# summary margin. An explicitly exported GATE_WATCHDOG_PACK still wins.
+FLAKE_PACK_RUN_BUDGET="${FLAKE_PACK_WATCHDOG:-3600}"
+PACK_SUMMARY_MARGIN="${PACK_SUMMARY_MARGIN:-600}"
+if [ -z "${GATE_WATCHDOG_PACK:-}" ]; then
+  GATE_WATCHDOG_PACK=$(( FLAKE_PACK_RUN_BUDGET * (REPEAT + 1) + PACK_SUMMARY_MARGIN ))
+fi
 
 # ---------------------------------------------------------------------------
 # The Linux re-exec. The gate asserts Linux behaviour (futex wait words, std
@@ -124,15 +170,22 @@ if [ "$NATIVE" = "0" ] && [ "$LIST" = "0" ] && [ -z "${GATE_IN_CONTAINER:-}" ] &
   PARENT_NAME="$(basename "$(cd "$ROOT/.." && pwd -P)")"
   REPO_NAME="$(basename "$ROOT")"
   CONTAINER_WS="/work/$PARENT_NAME/$REPO_NAME"
-  # Every pin below matches `.github/workflows/ci.yml` and
-  # `.github/workflows/audit.yml`: a local gate and CI resolve the same
-  # toolchains and utilities, so "works here" means "works there".
+  # Stable is pinned (`1.99.1`, matching `.github/workflows/ci.yml`); the
+  # nightly that builds the atomics guests is deliberately NOT: CI installs
+  # `nightly`, and this container tracks the same channel, so every gate run
+  # compiles the platform's guests with the newest compiler and a compiler
+  # regression surfaces here instead of behind a pin. The channel is refreshed
+  # on every run (`rustup update`), since the mounted rustup volume would
+  # otherwise keep the first nightly it ever installed. Set
+  # SELIUM_NIGHTLY_TOOLCHAIN to a dated toolchain only to reproduce a
+  # failure. Installable user-space tools (wasm-tools, openspec) are not
+  # pinned either: the gate asserts their capability, so a current release is
+  # the supported one.
   RUST_TOOLCHAIN="${SELIUM_RUST_TOOLCHAIN:-1.99.1}"
-  NIGHTLY_TOOLCHAIN="${SELIUM_NIGHTLY_TOOLCHAIN:-nightly-2026-10-25}"
-  WASM_TOOLS_VERSION="${WASM_TOOLS_VERSION:-1.259.0}"
-  OPENSPEC_VERSION="${OPENSPEC_VERSION:-1.16.0}"
-  # The base image must be >= the pinned toolchain for rustup to resolve it;
-  # the mounted rustup volume keeps the pin installed across runs.
+  NIGHTLY_TOOLCHAIN="${SELIUM_NIGHTLY_TOOLCHAIN:-nightly}"
+  # The base image must be >= the pinned stable toolchain for rustup to
+  # resolve it; the mounted rustup volume keeps the toolchains installed
+  # across runs.
   RUST_IMAGE="${RUST_IMAGE:-rust:${RUST_TOOLCHAIN}}"
 
   TTY_ARGS=()
@@ -152,8 +205,6 @@ if [ "$NATIVE" = "0" ] && [ "$LIST" = "0" ] && [ -z "${GATE_IN_CONTAINER:-}" ] &
     -e WS="$CONTAINER_WS" \
     -e GATE_IN_CONTAINER=1 \
     -e SELIUM_NIGHTLY_TOOLCHAIN="$NIGHTLY_TOOLCHAIN" \
-    -e WASM_TOOLS_VERSION="$WASM_TOOLS_VERSION" \
-    -e OPENSPEC_VERSION="$OPENSPEC_VERSION" \
     -e RUST_TOOLCHAIN="$RUST_TOOLCHAIN" \
     -e CARGO_INCREMENTAL=0 \
     -e CARGO_TARGET_DIR=/target \
@@ -169,14 +220,14 @@ if [ "$NATIVE" = "0" ] && [ "$LIST" = "0" ] && [ -z "${GATE_IN_CONTAINER:-}" ] &
         --component clippy,rustfmt --target wasm32-unknown-unknown >/dev/null
       rustup toolchain install "$SELIUM_NIGHTLY_TOOLCHAIN" \
         --component rust-src --target wasm32-unknown-unknown >/dev/null
-      if ! command -v wasm-tools >/dev/null 2>&1 ||
-        [ "$(wasm-tools --version)" != "wasm-tools $WASM_TOOLS_VERSION" ]; then
-        cargo install wasm-tools --version "$WASM_TOOLS_VERSION" --locked --force \
+      rustup update "$SELIUM_NIGHTLY_TOOLCHAIN" >/dev/null
+      if ! command -v wasm-tools >/dev/null 2>&1; then
+        cargo install wasm-tools --locked --force \
           --no-default-features --features print
       fi
       if ! command -v openspec >/dev/null 2>&1; then
         apt-get install -y -qq nodejs npm >/dev/null
-        npm install -g "@fission-ai/openspec@$OPENSPEC_VERSION" >/dev/null
+        npm install -g "@fission-ai/openspec" >/dev/null
       fi
       exec scripts/gate.sh "$@"
     ' bash ${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}
@@ -190,17 +241,24 @@ export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}"
 step_fmt() { cargo fmt --all --check; }
 step_check() { cargo check --workspace --all-targets; }
 step_clippy() { cargo clippy --workspace --all-targets -- -D warnings; }
-step_tests() { cargo test --workspace --all-targets; }
-step_doc_tests() { cargo test --workspace --doc; }
+step_watchdog() { scripts/watchdog.sh --self-test; }
+step_tests() {
+  scripts/watchdog.sh "$GATE_WATCHDOG_TESTS" "workspace tests" -- \
+    cargo test --workspace --all-targets
+}
+step_doc_tests() {
+  scripts/watchdog.sh "$GATE_WATCHDOG_DOC_TESTS" "doc tests" -- \
+    cargo test --workspace --doc
+}
 step_wasm_prereqs() { scripts/build-all.sh; }
 step_shared_memory() {
-  local expected_wasm_tools="${WASM_TOOLS_VERSION:-1.259.0}"
-  local actual_wasm_tools
-  actual_wasm_tools="$(wasm-tools --version)" || return 1
-  if [ "$actual_wasm_tools" != "wasm-tools $expected_wasm_tools" ]; then
-    echo "cached wasm-tools is $actual_wasm_tools; expected wasm-tools $expected_wasm_tools" >&2
+  # The tool's identity is not asserted: any release that can print a module
+  # satisfies this check, and the printed structure (memory 0 declared shared
+  # with a maximum) is the contract.
+  command -v wasm-tools >/dev/null 2>&1 || {
+    echo "wasm-tools is not installed or not on PATH" >&2
     return 1
-  fi
+  }
   # The atomics net-demo the fast-path test loads must declare memory 0 shared
   # with a maximum, or the wasmtiny validator rejects its atomic instructions
   # and the fast path can never activate. This is the assertion the former
@@ -223,18 +281,36 @@ step_traceability() {
   scripts/check-traceability.sh
 }
 step_openspec() {
+  # A runnable validator, whatever its release: no version identity is asserted.
+  command -v openspec >/dev/null 2>&1 || {
+    echo "openspec is not installed or not on PATH" >&2
+    return 1
+  }
+  openspec --version >/dev/null 2>&1 || {
+    echo "openspec is not runnable" >&2
+    return 1
+  }
   # Strict validation for every active change plus the stale-path check, so a
   # malformed delta or a proposal pointing at deleted code cannot land.
   scripts/check-openspec.sh
 }
 step_stage2() {
-  cargo test -p selium-kernel --features stage2-wait-words --test wait_notify &&
-    cargo test -p selium-kernel -p selium-runtime --features selium-runtime/stage2-wait-words
+  scripts/watchdog.sh "$GATE_WATCHDOG_STAGE2" "stage-2 wait-word conformance" -- \
+    bash -c '
+      cargo test -p selium-kernel --features stage2-wait-words --test wait_notify &&
+        cargo test -p selium-kernel -p selium-runtime --features selium-runtime/stage2-wait-words
+    '
 }
-step_ignored_pack() { scripts/flake-check.sh --runs "$REPEAT"; }
+step_ignored_pack() {
+  scripts/watchdog.sh "$GATE_WATCHDOG_PACK" "ignored pack" -- \
+    scripts/flake-check.sh --runs "$REPEAT"
+}
 step_soak() {
-  cargo test -p selium-runtime --test soak -- --ignored &&
-    cargo test -p selium-runtime --test crash_consistency -- --ignored
+  scripts/watchdog.sh "$GATE_WATCHDOG_SOAK" "soak lanes" -- \
+    bash -c '
+      cargo test -p selium-runtime --test soak -- --ignored &&
+        cargo test -p selium-runtime --test crash_consistency -- --ignored
+    '
 }
 
 step_release_tools() {
@@ -264,6 +340,7 @@ else
   add_step "formatting" step_fmt
   add_step "cargo check" step_check
   add_step "clippy" step_clippy
+  add_step "watchdog self-test" step_watchdog
   add_step "workspace tests" step_tests
   add_step "doc tests" step_doc_tests
   add_step "wasm prerequisites" step_wasm_prereqs

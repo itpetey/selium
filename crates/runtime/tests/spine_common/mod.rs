@@ -20,15 +20,97 @@ use std::{
     fs::OpenOptions,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use selium_abi::{
-    ActivityKind, Capability, CapabilityGrant, Namespace, ResourceClass, ResourceSelector,
-};
+use selium_abi::{Capability, CapabilityGrant, Namespace, ResourceClass, ResourceSelector};
 use selium_client::{ClientIdentity, ConnectOptions, FlatMsg as _};
 use selium_kernel::Kernel;
-use selium_runtime::{Runtime, RuntimeConfig, SystemGuestArg, SystemGuestDescriptor};
+use selium_runtime::{
+    BootstrapReport, ReadinessMilestoneDeclaration, ReadinessTrigger, Runtime, RuntimeConfig,
+    SystemGuestArg, SystemGuestDescriptor,
+};
+
+/// Installs the opt-in host-side wake timeline for a spine.
+///
+/// With `RUST_LOG=selium_runtime=debug`, every wait registration,
+/// cancellation, generation advance, and mailbox wake delivery is printed
+/// with a timestamp, so a liveness-backstop expiry can be triaged from the
+/// delivery history instead of a blind timeout. Off by default: with no
+/// `RUST_LOG` nothing is installed and no timing is perturbed.
+pub(crate) fn init_wake_timeline() {
+    if std::env::var_os("RUST_LOG").is_some_and(|value| !value.is_empty()) {
+        // A subscriber may already be installed by another test in this
+        // binary; either outcome is fine.
+        drop(
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .try_init(),
+        );
+    }
+}
+
+/// Asserts that every guest a spine bootstrapped executes on a worker pool.
+///
+/// The spines are the pooled rollout's end-to-end evidence. Without this
+/// assertion a silent fallback to the cooperative reactor — a plain-built
+/// artifact, a missed manifest opt-in — would satisfy them while proving
+/// nothing about the pooled wake paths.
+pub(crate) fn assert_all_pooled(runtime: &Runtime, report: &BootstrapReport) {
+    for guest in &report.guests {
+        assert_pooled(runtime, report, &guest.name);
+    }
+}
+
+/// Fixture guests the spines bootstrap alongside the platform's system
+/// guests. They are test probes and demos that opt into pooling no more than
+/// any other non-system guest, so they run on the cooperative reactor.
+///
+/// The list is a denylist on purpose: an unknown fixture name fails
+/// [`assert_system_guests_pooled`] loudly and has to be classified here,
+/// whereas an allowlist of system guests would silently stop asserting a
+/// guest the moment a spine renamed it.
+const SPINE_FIXTURES: &[&str] = &[
+    "identity-onboard",
+    "power-cycle-op",
+    "power-cycle-quota",
+    "workload",
+    "discovery-probe",
+    "deploy-probe",
+    "control-probe",
+    "dns-demo",
+    "quic-demo",
+];
+
+/// Asserts that every system guest a spine bootstrapped executes on a worker
+/// pool, skipping the fixture guests listed in [`SPINE_FIXTURES`].
+pub(crate) fn assert_system_guests_pooled(runtime: &Runtime, report: &BootstrapReport) {
+    for guest in &report.guests {
+        if SPINE_FIXTURES.contains(&guest.name.as_str()) {
+            continue;
+        }
+        assert_pooled(runtime, report, &guest.name);
+    }
+}
+
+/// Asserts that the bootstrapped guest named `name` executes on a worker
+/// pool.
+///
+/// For spines that also bootstrap fixture guests — which opt into pooling
+/// no more than any other non-system guest — this names the system guests
+/// individually instead of demanding it of every guest.
+pub(crate) fn assert_pooled(runtime: &Runtime, report: &BootstrapReport, name: &str) {
+    let guest = report
+        .guests
+        .iter()
+        .find(|guest| guest.name == name)
+        .unwrap_or_else(|| panic!("bootstrap report contains guest {name}"));
+    let workers = runtime.multithreaded_worker_count(guest.process_id);
+    assert!(
+        workers.is_some(),
+        "system guest `{name}` must execute on the worker pool, not the cooperative reactor"
+    );
+}
 
 /// The single-instance bridge route's server certificate (SAN `bridge`),
 /// provisioned into the `tls-certs` blob store before the connector guest
@@ -217,6 +299,10 @@ pub(crate) fn bridge_server_descriptor(
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "route-ready",
+            ReadinessTrigger::RouteReady,
+        )],
         handlers: Vec::new(),
     }
 }
@@ -285,6 +371,10 @@ pub(crate) fn connector_descriptor(
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "listener-bound",
+            ReadinessTrigger::ListenerBound,
+        )],
         handlers: vec!["sel-quic".to_string()],
     }
 }
@@ -318,6 +408,10 @@ pub(crate) fn control_plane_descriptor(module_bytes: Vec<u8>) -> SystemGuestDesc
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "route-ready",
+            ReadinessTrigger::RouteReady,
+        )],
         handlers: Vec::new(),
     }
 }
@@ -354,6 +448,10 @@ pub(crate) fn discovery_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescript
         ],
         tenant: None,
         discovery_service: true,
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "listener-bound",
+            ReadinessTrigger::ListenerBound,
+        )],
         handlers: Vec::new(),
     }
 }
@@ -410,6 +508,10 @@ pub(crate) fn identity_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescripto
         grants: selium_identity::identity_grants(),
         tenant: None,
         discovery_service: false,
+        readiness_milestones: vec![
+            ReadinessMilestoneDeclaration::new("ca-issued", ReadinessTrigger::CertificateIssued),
+            ReadinessMilestoneDeclaration::startup("route-ready", ReadinessTrigger::RouteReady),
+        ],
         handlers: Vec::new(),
     }
 }
@@ -469,6 +571,7 @@ pub(crate) fn operator_descriptor_named(
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -499,6 +602,7 @@ pub(crate) fn probe_domains(runtime: &Runtime, name: &str) -> u64 {
                 ],
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             state_dir: None,
@@ -674,66 +778,22 @@ pub(crate) fn store_descriptor(_dependencies: Vec<String>) -> SystemGuestDescrip
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "route-ready",
+            ReadinessTrigger::RouteReady,
+        )],
         handlers: Vec::new(),
     }
 }
 
-#[expect(clippy::panic, reason = "test helper")]
 pub(crate) fn wait_for_logs(
     runtime: &Runtime,
     process_id: u64,
     needles: &[(&str, usize)],
     timeout: Duration,
 ) -> Vec<String> {
-    let mut seen: Vec<String> = Vec::new();
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        // A guest that has already exited has no log channel left. That is not
-        // an error for a waiter: it means no further frames are coming, and
-        // the interesting diagnosis is what it logged *before* it went. Report
-        // the timeout rather than panicking on the drain, so the accumulated
-        // lines are what the caller sees.
-        seen.extend(drain_logs_if_live(runtime, process_id));
-        // The reap path drains a departing guest's remaining frames into its
-        // `ProcessExited` activity record before releasing the channel. A
-        // short-lived guest can therefore finish before its waiter observes
-        // the channel at all; read the record too so the milestone stays
-        // observable. (Without this, `power_cycle` lost the quota leg's line
-        // whenever that leg completed before the test reached it, which the
-        // enforced pack reproduced under load.) The record is a joined summary
-        // of the drained lines, so add it once.
-        if !runtime.is_guest_resident(process_id) {
-            for message in reaped_log_lines(runtime, process_id) {
-                if !seen.contains(&message) {
-                    seen.push(message);
-                }
-            }
-        }
-        if needles.iter().all(|(needle, count)| {
-            seen.iter()
-                .filter(|message| message.contains(needle))
-                .count()
-                >= *count
-        }) {
-            return seen;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    panic!("timed out waiting for {needles:?} in guest log; got {seen:?}");
-}
-
-/// Log summaries the reap path moved into the activity log for `process_id`.
-///
-/// A guest that exits has its remaining log frames drained into the
-/// `ProcessExited` activity record before the channel is released, so this is
-/// the only place its last lines survive.
-fn reaped_log_lines(runtime: &Runtime, process_id: u64) -> Vec<String> {
-    runtime
-        .activity_log()
-        .iter()
-        .filter(|event| {
-            event.process_id == Some(process_id) && event.kind == ActivityKind::ProcessExited
-        })
-        .map(|event| event.message.clone())
-        .collect()
+    // The durable mirror is the single oracle: records another observer (or
+    // the exit-path drain) already consumed remain visible, so no per-site
+    // reap compensation is needed.
+    super::common::wait_for_logs(runtime, process_id, needles, timeout)
 }

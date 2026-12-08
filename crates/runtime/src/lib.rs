@@ -6,6 +6,9 @@ pub use config::{
 };
 pub use error::{Error, Result};
 pub use keyring::{CaStore, InMemoryCaStore, KeyMaterial, Keyring, KeyringBootstrap, KeyringError};
+pub use readiness::{
+    ReadinessMilestone, ReadinessMilestoneDeclaration, ReadinessNotReady, ReadinessTrigger,
+};
 pub use runtime::Runtime;
 
 mod bootstrap;
@@ -20,6 +23,7 @@ mod module_probe;
 mod multithreaded;
 mod network;
 mod process;
+mod readiness;
 mod region_provider;
 mod runtime;
 mod timer;

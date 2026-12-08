@@ -1,9 +1,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use selium_abi::{ActivityEvent, Capability, CapabilityGrant, ResourceIdentity, ResourceSelector};
+use selium_service::FlatMsg;
 use selium_shm::{Channel, ChannelBackpressure, transport::ShmTransport};
 use selium_wire::{framed::FramedWrite, pubsub::Publisher};
 use tracing::info;
@@ -35,6 +37,27 @@ pub(crate) struct LoadedGuest {
     pub(crate) entrypoint_results: Vec<WasmValue>,
 }
 
+/// Liveness backstop for a declared startup milestone.
+///
+/// The wait itself is event-driven (a milestone firing or a process exit both
+/// arrive on the activity stream); this bound exists only so a guest that
+/// neither becomes resident nor exits fails bootstrap by name instead of
+/// hanging it. Chosen above observed boot latencies under lane load: the
+/// spines' whole boots (AOT compilation included) take up to roughly five
+/// minutes under pack load, and the slowest declared milestone in the
+/// recorded runs fired within tens of seconds of the spawn pass ending, so
+/// two minutes leaves a factor of margin without letting a silent guest
+/// hold bootstrap for a lane's length. Tests accelerate it through
+/// [`Runtime::inject_startup_backstop`].
+const STARTUP_BACKSTOP: Duration = Duration::from_secs(120);
+
+/// One pooled guest whose declared startup milestone bootstrap observes.
+struct StartupExpectation {
+    process_id: selium_abi::ProcessId,
+    guest: String,
+    milestone: String,
+}
+
 impl Runtime {
     /// Boots all configured system guests in declaration order, in a single
     /// pass.
@@ -49,6 +72,11 @@ impl Runtime {
         // directory, load or generate the host PKI hierarchy, and reconstruct
         // per-tenant volume usage — all before any guest runs.
         self.prepare_state_root(config.state_dir.as_deref())?;
+
+        // The timer driver owns every guest deadline. Start it eagerly and fail
+        // bootstrap when the thread cannot start: a runtime whose guest timers
+        // silently never fire is worse than one that refuses to boot.
+        crate::timer::TimerDriver::ensure_started(self)?;
 
         // The metering producer: a one-second host ticker projecting fresh
         // per-process observations into the kernel, so the bookkeeper's
@@ -152,6 +180,10 @@ impl Runtime {
         let mut names = BTreeSet::new();
         let mut claims: BTreeMap<String, String> = BTreeMap::new();
         let mut report = BootstrapReport::default();
+        let mut startup = Vec::new();
+        // Taken before the pass: an exit during a later guest's spawn must still
+        // be observed, and the activity log is durable.
+        let activity_cursor = self.activity_log().len();
         for descriptor in config.system_guests {
             if !names.insert(descriptor.name.clone()) {
                 // Reject the configuration without leaking the guests already
@@ -168,6 +200,19 @@ impl Runtime {
                     )));
                 }
             }
+            if descriptor
+                .readiness_milestones
+                .iter()
+                .filter(|declaration| declaration.startup)
+                .count()
+                > 1
+            {
+                self.rollback_bootstrapped(&report);
+                return Err(Error::Host(format!(
+                    "guest {} declares more than one startup milestone",
+                    descriptor.name
+                )));
+            }
             let bootstrapped = match self.spawn_system_guest(descriptor.clone()) {
                 Ok(bootstrapped) => bootstrapped,
                 Err(error) => {
@@ -178,10 +223,133 @@ impl Runtime {
             if descriptor.discovery_service {
                 *self.discovery_process_id.lock() = Some(bootstrapped.process_id);
             }
+            // A pooled guest that declares a startup milestone is observed
+            // after the whole pass: bootstrap reports it resident only once the
+            // milestone fired (or fails when it exited first). Cooperative
+            // guests and descriptors without a startup milestone keep
+            // fire-and-forget bootstrap.
+            if crate::module_probe::probe(&descriptor.module_bytes).multithreaded()
+                && let Some(declaration) = descriptor
+                    .readiness_milestones
+                    .iter()
+                    .find(|declaration| declaration.startup)
+            {
+                startup.push(StartupExpectation {
+                    process_id: bootstrapped.process_id,
+                    guest: bootstrapped.name.clone(),
+                    milestone: declaration.name.clone(),
+                });
+            }
             report.guests.push(bootstrapped);
         }
 
+        if let Err(error) = self.observe_startup(&startup, activity_cursor) {
+            self.rollback_bootstrapped(&report);
+            return Err(error);
+        }
+
         Ok(report)
+    }
+
+    /// Waits for each pooled guest's declared startup milestone.
+    ///
+    /// Starts are never gated or reordered: the whole declaration-order pass
+    /// has already spawned every guest, and this only observes the outcome.
+    /// A process exit recorded before its milestone is a typed failure carrying
+    /// the guest's own log tail; the backstop covers a guest that neither
+    /// fires nor exits.
+    fn observe_startup(
+        &self,
+        expectations: &[StartupExpectation],
+        mut cursor: usize,
+    ) -> Result<()> {
+        if expectations.is_empty() {
+            return Ok(());
+        }
+        let backstop = self.startup_backstop();
+        let started = Instant::now();
+        let mut pending: Vec<&StartupExpectation> = expectations.iter().collect();
+        loop {
+            let reached = self.readiness_milestones();
+            pending.retain(|expectation| {
+                !reached.iter().any(|milestone| {
+                    milestone.process_id == expectation.process_id
+                        && milestone.milestone == expectation.milestone
+                })
+            });
+            let Some(next) = pending.first() else {
+                return Ok(());
+            };
+            let elapsed = started.elapsed();
+            if elapsed >= backstop {
+                return Err(Error::GuestStartupTimedOut {
+                    guest: next.guest.clone(),
+                    milestone: next.milestone.clone(),
+                    waited: elapsed,
+                });
+            }
+            let wait = backstop.saturating_sub(elapsed);
+            let events = self.kernel.processes().wait_for_activity_from(
+                cursor,
+                u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            );
+            cursor += events.len();
+            for event in events {
+                if event.kind != selium_abi::ActivityKind::ProcessExited {
+                    continue;
+                }
+                let Some(process_id) = event.process_id else {
+                    continue;
+                };
+                let Some(expectation) = pending
+                    .iter()
+                    .find(|expectation| expectation.process_id == process_id)
+                else {
+                    continue;
+                };
+                let logs = self.mirrored_log_messages(process_id);
+                self.kernel.processes().record_activity(ActivityEvent {
+                    kind: selium_abi::ActivityKind::ProcessExited,
+                    process_id: Some(process_id),
+                    message: format!(
+                        "guest {} failed during bootstrap: exited before startup milestone {:?}; guest logs: {logs:?}",
+                        expectation.guest, expectation.milestone
+                    ),
+                });
+                return Err(Error::GuestStartupFailed {
+                    guest: expectation.guest.clone(),
+                    milestone: expectation.milestone.clone(),
+                    logs,
+                });
+            }
+        }
+    }
+
+    /// The startup-observation backstop: the reviewed production bound, or
+    /// the accelerated value a test injected.
+    fn startup_backstop(&self) -> Duration {
+        match self
+            .faults
+            .startup_backstop_ms
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => STARTUP_BACKSTOP,
+            millis => Duration::from_millis(millis),
+        }
+    }
+
+    /// Decodes a process's durable log mirror into messages.
+    fn mirrored_log_messages(&self, process_id: selium_abi::ProcessId) -> Vec<String> {
+        self.kernel
+            .processes()
+            .observe_log_mirror(process_id)
+            .iter()
+            .filter_map(|frame| {
+                FlatMsg::decode(frame)
+                    .ok()
+                    .map(|record: selium_service::log::LogRecord| record.message)
+            })
+            .collect()
     }
 
     /// Creates the discovery pub/sub feed ring and RPC listener.
@@ -243,6 +411,11 @@ impl Runtime {
             descriptor.entrypoint.clone(),
             grants.clone(),
         );
+        self.declare_readiness(
+            process.local_id,
+            &descriptor.name,
+            &descriptor.readiness_milestones,
+        );
         self.persist_process_authority(process.local_id, grants, descriptor.tenant.clone(), None);
         // The process owns itself as a resource from the moment it exists: the
         // entrypoint publishes its own node before the host would otherwise get
@@ -268,6 +441,10 @@ impl Runtime {
                 (selium_abi::ResourceClass::HostQueue, listener_shared_id),
                 String::new(),
             );
+            // The discovery listener is host-minted and explicitly wired into
+            // this guest: the host can observe it as bound at spawn, which is
+            // the milestone a descriptor declares as `listener-bound`.
+            self.observe_readiness(process.local_id, crate::ReadinessTrigger::ListenerBound);
         }
 
         // Shared-page fast-path detection: probe the guest's module bytes
@@ -279,7 +456,21 @@ impl Runtime {
             self.cleanup_failed_process(process.local_id)?;
             return Err(error);
         }
+        // A module that exports the worker entry but lacks the atomics shape
+        // selected the pooled reactor at build time; running it cooperatively
+        // would pair a pooled guest with the cooperative wake carrier, and
+        // pooling it would spin on a missing notify. Reject the shape.
+        if fastpath.worker_entry && !fastpath.multithreaded() {
+            self.cleanup_failed_process(process.local_id)?;
+            return Err(Error::InvalidPooledModule(descriptor.name.clone()));
+        }
         self.record_process_fastpath(process.local_id, fastpath.fast_path_capable());
+        // Record the execution mode before the entrypoint runs: a pooled
+        // guest registers its mailbox and parks generation waits during its
+        // entrypoint pass, and cross-guest wakes delivered in that window
+        // must already route to the pooled bitmap carrier (see
+        // `guest_is_multithreaded`).
+        self.record_process_pooled(process.local_id, fastpath.multithreaded());
         // Multithreaded execution is opt-in per guest via the module: a guest
         // exporting the worker entry runs on a dedicated worker pool (AOT);
         // every other guest keeps the cooperative single-worker reactor.
@@ -658,6 +849,7 @@ mod tests {
                 )],
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             state_dir: None,
@@ -694,6 +886,7 @@ mod tests {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         };
 
@@ -728,6 +921,7 @@ mod tests {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         };
 
@@ -766,6 +960,7 @@ mod tests {
                 grants: Vec::new(),
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: vec!["sel-quic".to_string()],
             })
             .expect("spawn handler guest");
@@ -792,6 +987,7 @@ mod tests {
                 )],
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             })
             .expect("spawn bridged guest");
@@ -823,6 +1019,7 @@ mod tests {
                 )],
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             state_dir: None,
@@ -858,6 +1055,7 @@ mod tests {
                 )],
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             state_dir: None,
@@ -893,6 +1091,7 @@ mod tests {
                 )],
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             state_dir: None,
@@ -902,5 +1101,244 @@ mod tests {
             .bootstrap_system_guests(config)
             .expect("a guest without a registration still boots");
         assert_eq!(report.guests.len(), 1);
+    }
+
+    /// A pooled module whose worker returns immediately (the pool exits) and
+    /// whose boot function does nothing else. It carries the full pooled shape
+    /// (shared memory, atomic notify, worker entry) so the probe selects the
+    /// pool.
+    fn pooled_exit_fixture() -> Vec<u8> {
+        wat::parse_str(
+            r#"(module
+                (memory 1 64 shared)
+                (func (export "boot") (result i32)
+                  (drop (memory.atomic.notify (i32.const 0) (i32.const 1)))
+                  i32.const 0)
+                (func (export "__selium_guest_worker") (param i32) (result i32)
+                  i32.const 0))"#,
+        )
+        .expect("compile pooled exit fixture")
+    }
+
+    /// A pooled module whose worker parks on the shared wake word until the
+    /// host stops it: its boot completes, it never exits on its own, and it
+    /// fires no readiness trigger. It carries the full pooled shape (shared
+    /// memory, atomic notify, worker entry) so the probe selects the pool.
+    fn pooled_park_fixture() -> Vec<u8> {
+        let mailbox_base = 0x1000_u32;
+        let mailbox_len = selium_abi::mailbox::BYTE_LEN;
+        let wake_word = mailbox_base + selium_abi::mailbox::WAKE_WORD_OFFSET as u32;
+        wat::parse_str(format!(
+            r#"(module
+                (import "selium" "mailbox_register" (func $mb (param i32 i32)))
+                (memory 1 2 shared)
+                (func (export "boot") (result i32)
+                  (i32.const {mailbox_base}) (i32.const {mailbox_len}) (call $mb)
+                  (i32.const {wake_word}) (i32.const 0) (i32.store)
+                  (drop (memory.atomic.notify (i32.const {wake_word}) (i32.const 1)))
+                  i32.const 0)
+                (func (export "__selium_guest_worker") (param i32) (result i32)
+                  (drop (memory.atomic.wait32 (i32.const {wake_word}) (i32.const 0) (i64.const -1)))
+                  i32.const 0))"#
+        ))
+        .expect("compile pooled park fixture")
+    }
+
+    fn pooled_park_descriptor(name: &str) -> crate::SystemGuestDescriptor {
+        let mut descriptor = pooled_exit_descriptor(name, true);
+        descriptor.module_bytes = pooled_park_fixture();
+        descriptor
+    }
+
+    /// The backstop covers a pooled guest that neither fires its startup
+    /// milestone nor exits: bootstrap fails with the typed timeout naming the
+    /// guest and the milestone, and the silent pool is rolled back without a
+    /// wedge. The backstop is accelerated so the branch runs in milliseconds.
+    #[test]
+    fn pooled_guest_that_neither_exits_nor_reaches_its_startup_milestone_times_out() {
+        let runtime = Runtime::default();
+        runtime.set_worker_count("silent", 1);
+        runtime.inject_startup_backstop(Some(Duration::from_millis(300)));
+        let started = Instant::now();
+        let error = runtime
+            .bootstrap_system_guests(RuntimeConfig {
+                start_discovery: false,
+                system_guests: vec![pooled_park_descriptor("silent")],
+                state_dir: None,
+            })
+            .expect_err("a silent pooled guest must fail bootstrap at the backstop");
+        assert!(
+            matches!(
+                &error,
+                Error::GuestStartupTimedOut { guest, milestone, waited }
+                    if guest == "silent"
+                        && milestone == "listener-bound"
+                        && *waited >= Duration::from_millis(300)
+            ),
+            "unexpected bootstrap error: {error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("silent") && text.contains("listener-bound"),
+            "the timeout names the guest and the milestone: {text}"
+        );
+        // The wait was the accelerated backstop, not a spin or the
+        // production bound.
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the accelerated backstop must bound the wait: took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            runtime.loaded_guest_count(),
+            0,
+            "the silent pool must be rolled back"
+        );
+        let silent = runtime
+            .activity_log()
+            .into_iter()
+            .find(|event| event.message.contains("guest silent bootstrapped"))
+            .and_then(|event| event.process_id)
+            .expect("the silent guest was spawned before the backstop");
+        assert!(
+            !runtime
+                .activity_log()
+                .iter()
+                .any(|event| event.process_id == Some(silent) && event.message.contains("wedged")),
+            "the rolled-back pool must stop cleanly: {:?}",
+            runtime.activity_log()
+        );
+        runtime.shutdown();
+    }
+
+    /// A pooled guest that reaches its startup milestone inside the backstop
+    /// passes bootstrap as soon as the milestone fires: the wait is
+    /// event-driven, so an accelerated backstop far shorter than the
+    /// production bound is never a race for a guest that does become ready.
+    #[test]
+    fn pooled_guest_reaching_its_startup_milestone_inside_the_backstop_passes() {
+        let runtime = Runtime::default();
+        runtime.set_worker_count("late-ready", 1);
+        runtime.inject_startup_backstop(Some(Duration::from_secs(10)));
+        let firing = runtime.clone();
+        let fired = std::thread::spawn(move || {
+            // Fire the declared trigger as soon as the guest is bootstrapped
+            // (the host records that before observing startup).
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let process_id = firing
+                    .activity_log()
+                    .into_iter()
+                    .find(|event| {
+                        event.message.contains("guest late-ready bootstrapped")
+                            && event.process_id.is_some()
+                    })
+                    .and_then(|event| event.process_id);
+                match process_id {
+                    Some(process_id) => {
+                        std::thread::sleep(Duration::from_millis(100));
+                        firing
+                            .observe_readiness(process_id, crate::ReadinessTrigger::ListenerBound);
+                        return;
+                    }
+                    None if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    None => return,
+                }
+            }
+        });
+        let report = runtime
+            .bootstrap_system_guests(RuntimeConfig {
+                start_discovery: false,
+                system_guests: vec![pooled_park_descriptor("late-ready")],
+                state_dir: None,
+            })
+            .expect("a guest that reaches its milestone inside the backstop bootstraps");
+        fired.join().expect("firing thread");
+        assert_eq!(report.guests.len(), 1);
+        assert!(
+            runtime
+                .readiness_milestones()
+                .iter()
+                .any(|milestone| milestone.service == "late-ready"
+                    && milestone.milestone == "listener-bound"),
+            "the milestone that released bootstrap is recorded"
+        );
+        for guest in &report.guests {
+            drop(runtime.stop_process(guest.process_id));
+        }
+        runtime.shutdown();
+    }
+
+    fn pooled_exit_descriptor(name: &str, startup: bool) -> crate::SystemGuestDescriptor {
+        crate::SystemGuestDescriptor {
+            name: name.to_string(),
+            module_id: format!("{name}-module"),
+            module_bytes: pooled_exit_fixture(),
+            entrypoint: "boot".to_string(),
+            arguments: Vec::new(),
+            grants: Vec::new(),
+            tenant: None,
+            discovery_service: false,
+            readiness_milestones: if startup {
+                vec![crate::ReadinessMilestoneDeclaration::startup(
+                    "listener-bound",
+                    crate::ReadinessTrigger::ListenerBound,
+                )]
+            } else {
+                Vec::new()
+            },
+            handlers: Vec::new(),
+        }
+    }
+
+    // scenario: guest-worker-pool/pooled-guest-startup-failures-are-seen/guest-without-a-startup-milestone-keeps-fire-and-forget-bootstrap
+    #[test]
+    fn pooled_guest_without_startup_milestone_keeps_fire_and_forget_bootstrap() {
+        let runtime = Runtime::default();
+        runtime.set_worker_count("no-milestone", 1);
+        let report = runtime
+            .bootstrap_system_guests(RuntimeConfig {
+                start_discovery: false,
+                system_guests: vec![pooled_exit_descriptor("no-milestone", false)],
+                state_dir: None,
+            })
+            .expect("a pooled guest with no startup milestone bootstraps without observation");
+        assert_eq!(report.guests.len(), 1);
+        runtime.shutdown();
+    }
+
+    // scenario: guest-worker-pool/pooled-guest-startup-failures-are-seen/connector-without-tls-material-fails-bootstrap
+    #[test]
+    fn pooled_guest_that_exits_before_its_startup_milestone_fails_bootstrap() {
+        let runtime = Runtime::default();
+        runtime.set_worker_count("failing", 1);
+        let error = runtime
+            .bootstrap_system_guests(RuntimeConfig {
+                start_discovery: false,
+                system_guests: vec![pooled_exit_descriptor("failing", true)],
+                state_dir: None,
+            })
+            .expect_err("a pooled guest that exits before its startup milestone must fail");
+        assert!(
+            matches!(&error, Error::GuestStartupFailed { guest, milestone, .. }
+                if guest == "failing" && milestone == "listener-bound"),
+            "unexpected bootstrap error: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("failing"),
+            "the failure names the guest: {error}"
+        );
+        assert!(
+            runtime.activity_log().iter().any(|event| {
+                event.message.contains("failed during bootstrap")
+                    && event.message.contains("failing")
+            }),
+            "the failure is recorded with the guest's diagnosis: {:?}",
+            runtime.activity_log()
+        );
+        assert_eq!(runtime.loaded_guest_count(), 0);
+        runtime.shutdown();
     }
 }

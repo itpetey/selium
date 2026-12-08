@@ -3,6 +3,13 @@ name: Test
 permissions:
   contents: read
 
+# A superseded head is not worth a runner: a second push to the same branch or
+# pull request cancels the older run. The event name is part of the group so a
+# scheduled or manually dispatched run does not cancel an in-progress push run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches:
@@ -57,8 +64,11 @@ jobs:
           toolchain: stable
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
-      # The atomics net-demo and mt-demo prerequisites need nightly + rust-src;
-      # scripts/build-all.sh builds them as part of the gate.
+      # The atomics guests (the net-demo and mt-demo fixtures and the eleven
+      # pooled system guests) need nightly + rust-src; scripts/build-all.sh
+      # builds them as part of the gate. The nightly is deliberately unpinned:
+      # the newest compiler building the platform's guests is the regression
+      # test against future compiler changes.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: nightly
@@ -67,13 +77,15 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
       # The wasm-patch guard and the shared-memory declaration check read the
-      # built modules with wasm-tools.
+      # built modules with wasm-tools. User-space tools are not version-pinned:
+      # the checks assert structure (the printed module declares shared memory),
+      # so a current release is the supported one.
       - name: install wasm-tools
         run: cargo install wasm-tools --locked --no-default-features --features print
         env:
           RUSTFLAGS: ""
 
-      - name: install OpenSpec (pinned)
+      - name: install OpenSpec
         run: npm install -g @fission-ai/openspec
       - name: verification gate
         run: scripts/gate.sh
@@ -137,6 +149,16 @@ jobs:
           components: rust-src
           targets: wasm32-unknown-unknown
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      # The atomics net-demo and mt-demo artifacts, and the pooled release
+      # shape of the eleven system guests, are only produced by
+      # scripts/build-all.sh; without them the wake, multithreaded and spine
+      # pack tests fail as missing artifacts rather than being exercised. Every
+      # lane that runs the pack builds them first (flake-check also seeds them
+      # when the cache is cold).
+      - name: build pack prerequisites
+        run: scripts/build-all.sh
+        working-directory: proto/arch3
 
       # Same entry point as the merge gate; the scheduled lane selects the
       # soak/crash steps and prints their results and the known-unknowns

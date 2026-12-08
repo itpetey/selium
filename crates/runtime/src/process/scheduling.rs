@@ -76,89 +76,186 @@ impl Runtime {
     }
 
     /// Delivers a wake to a guest task through the process's wake path
-    /// (mailbox + inline reactor poll for cooperative guests; parking-word
-    /// notify for multithreaded guests). Test/integration hook mirroring the
-    /// kernel poller's `note_generation_advance` wake delivery.
+    /// (the ring and an inline reactor poll for a cooperative guest; the
+    /// wake bitmap and a wake-word notify for a pooled one). Test/integration
+    /// hook mirroring the kernel poller's `note_generation_advance` wake
+    /// delivery.
     #[doc(hidden)]
     pub fn wake_guest_task(&self, process_id: ProcessId, task_id: selium_abi::TaskId) {
         self.wake_process_task(process_id, task_id);
     }
 
+    /// Test/integration hook: the wait registrations currently held for guest
+    /// tasks parked on host-writable rings, as `(process_id, task_id,
+    /// region_id)`. Diagnostic evidence for wake-delivery triage: a stall
+    /// with the waiter absent from this list lost its registration; a stall
+    /// with the waiter present lost the advance or the delivery.
+    #[doc(hidden)]
+    pub fn wait_registrations(&self) -> Vec<(ProcessId, TaskId, u64)> {
+        self.wait_registry
+            .lock()
+            .values()
+            .flat_map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| (entry.process_id, entry.task_id, entry.region_id))
+            })
+            .collect()
+    }
+
+    /// Test/integration hook: the number of live hostcall operations a
+    /// process currently retains against its bounded budget
+    /// (`MAX_OPERATIONS_PER_PROCESS`). Diagnostic evidence for
+    /// wake-delivery triage: a process pegged at the bound rejects every new
+    /// hostcall — including `WaitRegister` and the guest's own log writes,
+    /// so a lost registration can fail silently.
+    #[doc(hidden)]
+    pub fn hostcall_operation_count(&self, process_id: ProcessId) -> usize {
+        self.operations
+            .lock()
+            .values()
+            .filter(|operation| operation.process_id == process_id)
+            .count()
+    }
+
+    /// Test/integration hook: the pooled wake-bitmap words currently set in a
+    /// process's mailbox — the host→guest wakes that are staged but not yet
+    /// drained by a worker — plus the shared wake word's value. `None` when
+    /// the process has no mailbox. Diagnostic evidence for wake-delivery
+    /// triage: a stalled pooled guest with a set bit never drained it; a
+    /// stalled guest with an empty bitmap never received it.
+    #[doc(hidden)]
+    pub fn pending_wake_state(&self, process_id: ProcessId) -> Option<(Vec<u32>, u32)> {
+        let mailbox = self.mailboxes.lock().get(&process_id).cloned()?;
+        let memory = mailbox
+            .memory
+            .lock()
+            .map_err(|_lock_err| WasmError::Runtime("guest memory lock poisoned".to_string()))
+            .ok()?;
+        let mut words = Vec::with_capacity(selium_abi::mailbox::WAKE_BITS_WORDS);
+        for index in 0..selium_abi::mailbox::WAKE_BITS_WORDS {
+            let offset = mailbox.base + selium_abi::mailbox::wake_bit_word(index) as u32;
+            words.push(memory.read_u32(offset).ok()?);
+        }
+        let wake_word_offset = mailbox.base + selium_abi::mailbox::WAKE_WORD_OFFSET as u32;
+        let wake_word = memory.read_u32(wake_word_offset).ok()?;
+        Some((words, wake_word))
+    }
+
     pub(crate) fn wake_process_task(&self, process_id: ProcessId, task_id: selium_abi::TaskId) {
-        if let Some(mailbox) = self.mailboxes.lock().get(&process_id).cloned()
-            && let Err(error) = mailbox.enqueue(task_id)
-        {
-            debug!(
+        tracing::debug!(
+            process_id,
+            task_id,
+            "wake delivery: routing a task wake through the process mailbox"
+        );
+        let Some(mailbox) = self.mailboxes.lock().get(&process_id).cloned() else {
+            tracing::debug!(
                 process_id,
                 task_id,
-                error = %error,
-                "failed to enqueue guest task wake"
+                "wake delivery dropped: the process has no mailbox"
             );
             return;
-        }
+        };
         if self.guest_is_multithreaded(process_id) {
-            // Wake delivery by notify: bump the task's parking word and kick a
-            // parked worker so it resumes in place — the waking thread never
-            // drives the guest's reactor as a unit (see the
-            // channel-wake-wait and guest-worker-pool specs).
-            if let Some(mailbox) = self.mailboxes.lock().get(&process_id).cloned() {
-                if let Err(error) = mailbox.bump_task_parking_word(task_id) {
-                    debug!(
-                        process_id,
-                        task_id,
-                        error = %error,
-                        "failed to bump guest task parking word"
-                    );
-                }
-                // Bump the shared wake word before notifying, mirroring
-                // `set_stop`'s futex discipline: a notify that fires between a
-                // worker's re-check and its `wait32` registration would be
-                // consumed by nobody, so the word bump makes the worker's
-                // subsequent wait return on the value mismatch instead of
-                // sleeping to the timeout.
-                if let Err(error) = mailbox.bump_wake_word() {
-                    debug!(process_id, error = %error, "failed to bump guest wake word");
-                }
-                if let Err(error) = mailbox.notify_wake_word(1) {
-                    debug!(
-                        process_id,
-                        task_id,
-                        error = %error,
-                        "failed to notify guest task wake"
-                    );
-                }
+            // Wake delivery by bitmap: set the task's bucket, kick a parked
+            // worker, and let whichever worker takes the bitmap wake it — the
+            // waking thread never drives the guest's reactor as a unit (see
+            // the channel-wake-wait and guest-worker-pool specs). The bitmap
+            // cannot overflow, unlike the legacy ring.
+            if let Err(error) = mailbox.set_wake_bit(task_id) {
+                debug!(
+                    process_id,
+                    task_id,
+                    error = %error,
+                    "failed to set guest task wake bit"
+                );
+                return;
+            }
+            // Bump the shared wake word before notifying: a notify that fires
+            // between a worker's re-check and its `wait32` registration would
+            // be consumed by nobody, so the word bump makes the worker's
+            // subsequent wait return on the value mismatch instead of sleeping
+            // to the timeout. The notify is what releases an already-parked
+            // waiter.
+            if let Err(error) = mailbox.bump_wake_word() {
+                debug!(process_id, error = %error, "failed to bump guest wake word");
+            }
+            if let Err(error) = mailbox.notify_wake_word(1) {
+                debug!(
+                    process_id,
+                    task_id,
+                    error = %error,
+                    "failed to notify guest task wake"
+                );
             }
         } else {
+            if let Err(error) = mailbox.enqueue(task_id) {
+                debug!(
+                    process_id,
+                    task_id,
+                    error = %error,
+                    "failed to enqueue guest task wake"
+                );
+                return;
+            }
             self.poll_guest_until_stalled(process_id);
+        }
+    }
+
+    /// Wakes a pooled guest's pool without naming a task: bumps the shared
+    /// wake word and notifies one worker, so a worker re-checks the run queue
+    /// and the guest-visible queues it services. Used where the host has no
+    /// per-task waiter to name (for example an accept arriving while the guest
+    /// is between receives); a cooperative guest is polled instead.
+    fn wake_pooled_process(&self, process_id: ProcessId) {
+        let Some(mailbox) = self.mailboxes.lock().get(&process_id).cloned() else {
+            return;
+        };
+        if let Err(error) = mailbox.bump_wake_word() {
+            debug!(process_id, error = %error, "failed to bump guest wake word");
+        }
+        if let Err(error) = mailbox.notify_wake_word(1) {
+            debug!(process_id, error = %error, "failed to notify guest wake word");
         }
     }
 
     /// True when the process runs on the multithreaded worker pool (its
     /// module exports the worker entry) rather than the cooperative reactor.
+    ///
+    /// Derived from the spawn-time probe record (see
+    /// [`Runtime::record_process_pooled`]), never from `loaded_guests`:
+    /// during the pooled entrypoint pass the process is not yet in
+    /// `loaded_guests` even though its mailbox is registered and its tasks
+    /// park generation waits, and a cooperative poll removes a guest from
+    /// `loaded_guests` for the poll's duration. Either window would misroute
+    /// a wake onto the cooperative ring carrier, which a pooled guest never
+    /// drains — a permanently lost wake. The probe record exists for the
+    /// process's whole lifetime, from before the entrypoint to cleanup.
     fn guest_is_multithreaded(&self, process_id: ProcessId) -> bool {
-        self.loaded_guests
-            .lock()
-            .get(&process_id)
-            .is_some_and(|guest| {
-                matches!(
-                    guest.execution,
-                    crate::bootstrap::GuestExecution::Multithreaded(_)
-                )
-            })
+        self.pooled_processes.lock().contains(&process_id)
     }
 
-    /// Records a guest task's interest in a generation advance on a region.
+    /// Records whether the process's module selected the pooled execution
+    /// path, from the spawn-time module probe (before the entrypoint runs).
+    /// Consumed by wake delivery; removed at process cleanup.
+    pub(crate) fn record_process_pooled(&self, process_id: ProcessId, pooled: bool) {
+        let mut pooled_processes = self.pooled_processes.lock();
+        if pooled {
+            pooled_processes.insert(process_id);
+        } else {
+            pooled_processes.remove(&process_id);
+        }
+    }
+
+    /// Records a guest task's interest in a later advance on a region.
     ///
     /// Registrations are bounded: a parked task has exactly one outstanding
     /// interest per region, so a re-registration for the same task replaces
-    /// its stale entry rather than accumulating duplicates.
-    pub(crate) fn register_wait(
-        &self,
-        process_id: ProcessId,
-        task_id: TaskId,
-        region_id: u64,
-        generation: u64,
-    ) {
+    /// its stale entry rather than accumulating duplicates. The generation the
+    /// guest observed is not retained: delivery wakes every waiter on the
+    /// region (see [`Self::note_generation_advance`]), so a numeric filter
+    /// would be wrong for a multi-memory session's two independent counters.
+    pub(crate) fn register_wait(&self, process_id: ProcessId, task_id: TaskId, region_id: u64) {
         let mut registry = self.wait_registry.lock();
         registry
             .entry((process_id, region_id))
@@ -171,8 +268,14 @@ impl Runtime {
                 process_id,
                 task_id,
                 region_id,
-                generation,
             });
+        drop(registry);
+        tracing::debug!(
+            process_id,
+            task_id,
+            region_id,
+            "wait registered: an advance on the region wakes this task"
+        );
     }
 
     /// Drops all wait registrations for a task. Called when the task is
@@ -181,6 +284,11 @@ impl Runtime {
     /// regions the host never advances (guest-writable rings) would
     /// accumulate forever.
     fn cancel_waits_for_task(&self, process_id: ProcessId, task_id: TaskId) {
+        tracing::debug!(
+            process_id,
+            task_id,
+            "wait registrations cancelled: the task was woken and will re-register if it re-parks"
+        );
         let mut registry = self.wait_registry.lock();
         registry.retain(|_key, entries| {
             // Task ids are guest-local: match on both process and task.
@@ -210,18 +318,59 @@ impl Runtime {
         }
     }
 
-    /// Called when the host advances a region's generation. Checks the wait
-    /// registry and wakes any guest tasks whose registered generation has
-    /// been surpassed.
-    pub fn note_generation_advance(&self, region_id: u64, new_generation: u64) {
+    /// Drops every wait registration on a region. Called when the region is
+    /// destroyed: a freed region's id never advances again, so without this a
+    /// registration that outlived its waiter — a task dropped while parked, a
+    /// peer that never wrote — would stay in the table for the runtime's life.
+    pub(crate) fn drop_waits_for_region(&self, region_id: u64) {
+        let mut registry = self.wait_registry.lock();
+        registry.retain(|_key, entries| {
+            entries.retain(|entry| entry.region_id != region_id);
+            !entries.is_empty()
+        });
+    }
+
+    /// Drops every wait registration of a process. Called at process cleanup:
+    /// a stopped process can never re-poll, so its registrations are dead
+    /// weight that later advances would otherwise keep signalling.
+    pub(crate) fn drop_waits_for_process(&self, process_id: ProcessId) {
+        let mut registry = self.wait_registry.lock();
+        registry.retain(|_key, entries| {
+            entries.retain(|entry| entry.process_id != process_id);
+            !entries.is_empty()
+        });
+    }
+
+    /// Called when the host observes an advance on a region. Wakes every
+    /// guest that registered a waiter on that region.
+    ///
+    /// The registered generation is advisory, not a filter: a multi-memory
+    /// session's request and reply rings share one parent region id but keep
+    /// independent generation counters, so comparing the advance's value
+    /// against a waiter's would miss wakes in one direction (and wake the
+    /// other spuriously). Waking every waiter is safe — a spurious wake makes
+    /// the guest re-check its ring and re-park — and it is unconditional, so a
+    /// waiter that registered after the write is woken by the next advance
+    /// without depending on which counter moved.
+    ///
+    /// The carrier differs by execution mode. A cooperative guest receives a
+    /// per-task ring entry and is re-polled; its registered task id is sound
+    /// because its polls are serialised. A pooled guest receives a
+    /// **region-addressed** wake ([`Self::wake_pooled_region`]): the parked
+    /// task's identity is not reliably recoverable there — a future adapter's
+    /// waker carries no task id, and the pooled guest deliberately keeps no
+    /// per-worker ambient task to fall back on — so delivery must not depend
+    /// on it. The guest wakes every generation waiter it holds on the region
+    /// through the waker each one stored.
+    pub fn note_generation_advance(&self, region_id: u64, _new_generation: u64) {
         let mut wakeups: Vec<(ProcessId, TaskId)> = Vec::new();
         {
             let mut registry = self.wait_registry.lock();
             registry.retain(|_key, entries| {
                 entries.retain(|entry| {
-                    if entry.region_id == region_id && entry.generation < new_generation {
+                    if entry.region_id == region_id {
                         wakeups.push((entry.process_id, entry.task_id));
-                        false // remove matched entries
+                        false // remove woken entries; a still-parked task re-registers
                     } else {
                         true
                     }
@@ -231,13 +380,67 @@ impl Runtime {
         }
         // Cross-thread wakes (kernel poller threads) are safe here: see the
         // memory-model contract on `poll_guest_until_stalled`.
+        tracing::debug!(
+            region_id,
+            wakeups = ?wakeups,
+            "generation advance: waking every registered waiter on the region"
+        );
         let mut seen = std::collections::HashSet::new();
+        let mut pooled_signalled = std::collections::HashSet::new();
         for (process_id, task_id) in wakeups {
+            if self.guest_is_multithreaded(process_id) {
+                // One region-addressed wake per pooled guest, however many
+                // of its tasks wait on the region: the guest's own wake-up
+                // reaches each waiter through its stored waker.
+                if pooled_signalled.insert(process_id) {
+                    self.wake_pooled_region(process_id, region_id);
+                }
+                continue;
+            }
             if !seen.insert((process_id, task_id)) {
                 continue;
             }
             self.cancel_waits_for_task(process_id, task_id);
             self.wake_process_task(process_id, task_id);
+        }
+    }
+
+    /// Delivers a region-addressed generation wake to a pooled guest: sets the
+    /// advanced region's bucket in the wake bitmap, bumps the shared wake
+    /// word, and notifies one parked worker. The worker takes the bitmap and
+    /// wakes every generation waiter the guest holds on a region hashing to
+    /// that bucket, so no task id is named by the host at all.
+    fn wake_pooled_region(&self, process_id: ProcessId, region_id: u64) {
+        let Some(mailbox) = self.mailboxes.lock().get(&process_id).cloned() else {
+            tracing::debug!(
+                process_id,
+                region_id,
+                "region wake dropped: the process has no mailbox"
+            );
+            return;
+        };
+        if let Err(error) = mailbox.set_region_wake_bit(region_id) {
+            debug!(
+                process_id,
+                region_id,
+                error = %error,
+                "failed to set the guest's region wake bit"
+            );
+            return;
+        }
+        // The wake-word bump covers a worker between its re-check and its
+        // park; the notify releases an already-parked one (see
+        // `wake_process_task`).
+        if let Err(error) = mailbox.bump_wake_word() {
+            debug!(process_id, error = %error, "failed to bump guest wake word");
+        }
+        if let Err(error) = mailbox.notify_wake_word(1) {
+            debug!(
+                process_id,
+                region_id,
+                error = %error,
+                "failed to notify guest region wake"
+            );
         }
     }
 
@@ -470,10 +673,15 @@ impl Runtime {
         };
         if targets.is_empty() {
             // No tracked per-task waiter: poll the queue's owning process
-            // directly.
+            // directly. A pooled guest is never polled, so wake its pool
+            // instead — a worker re-checks the queue and takes the item.
             let process_id = self.queue_waiters.lock().get(&queue_local_id).copied();
             if let Some(process_id) = process_id {
-                self.poll_guest_until_stalled(process_id);
+                if self.guest_is_multithreaded(process_id) {
+                    self.wake_pooled_process(process_id);
+                } else {
+                    self.poll_guest_until_stalled(process_id);
+                }
             }
             return;
         }

@@ -29,13 +29,23 @@ use selium_abi::{OperationId, ProcessId, TaskId};
 
 use crate::runtime::{Runtime, WeakRuntime};
 
-/// One outstanding guest sleep, ordered by deadline.
+/// What a due deadline completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TimerCompletion {
+    /// A guest `Sleep` becomes `Ready`.
+    Sleep,
+    /// A parked host-queue receive becomes a typed timeout.
+    HostQueueRecvTimeout,
+}
+
+/// One outstanding guest deadline, ordered by deadline.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SleepRequest {
     pub(crate) deadline: Instant,
     pub(crate) operation_id: OperationId,
     pub(crate) process_id: ProcessId,
     pub(crate) task_id: TaskId,
+    pub(crate) completion: TimerCompletion,
 }
 
 /// Shared deadline queue: a min-heap of pending sleeps plus the condvar that
@@ -57,6 +67,9 @@ struct DeadlineQueue {
 pub(crate) struct TimerDriver {
     queue: Arc<DeadlineQueue>,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Why the driver thread could not be started, when it could not. Kept so
+    /// bootstrap fails loudly instead of entering a no-timer mode.
+    startup_error: Option<String>,
 }
 
 impl DeadlineQueue {
@@ -118,6 +131,20 @@ impl TimerDriver {
     pub(crate) fn for_runtime(runtime: &Runtime) -> &TimerDriver {
         runtime.timer_driver.get_or_init(|| {
             let queue = Arc::new(DeadlineQueue::default());
+            // Test seam: bootstrap's loud-start regression arms this to prove
+            // a spawn failure fails bootstrap rather than silently disabling
+            // guest timers. Off unless explicitly armed.
+            if runtime
+                .faults
+                .timer_driver_spawn_failure
+                .load(Ordering::SeqCst)
+            {
+                return TimerDriver {
+                    queue,
+                    handle: Mutex::new(None),
+                    startup_error: Some("injected timer-driver spawn failure".to_string()),
+                };
+            }
             let spawned = std::thread::Builder::new()
                 .name("selium-timer-driver".to_string())
                 .spawn({
@@ -125,14 +152,29 @@ impl TimerDriver {
                     let runtime = runtime.background_handle();
                     move || drive(queue, runtime)
                 });
+            let (handle, startup_error) = match spawned {
+                Ok(handle) => (Some(handle), None),
+                Err(error) => (None, Some(error.to_string())),
+            };
             TimerDriver {
                 queue,
-                // A spawn failure degrades to "guest timers never fire" — the
-                // same observable as a dead driver — rather than taking the
-                // host down over a background thread.
-                handle: Mutex::new(spawned.ok()),
+                handle: Mutex::new(handle),
+                startup_error,
             }
         })
+    }
+
+    /// Ensures the driver thread started, failing bootstrap when it did not.
+    ///
+    /// There is no silent no-timer mode: a runtime that cannot drive deadlines
+    /// must fail loudly, because every guest sleep and parked receive would
+    /// otherwise never complete.
+    pub(crate) fn ensure_started(runtime: &Runtime) -> crate::Result<()> {
+        let driver = Self::for_runtime(runtime);
+        match &driver.startup_error {
+            Some(message) => Err(crate::Error::TimerDriverStart(message.clone())),
+            None => Ok(()),
+        }
     }
 
     /// Stops the driver thread and joins it. Idempotent.
@@ -187,24 +229,49 @@ impl TimerDriver {
 }
 
 impl Runtime {
-    /// Marks a guest sleep the driver declared due as complete and delivers the
-    /// wake.
+    /// Marks a guest deadline the driver declared due as complete and delivers
+    /// the wake.
     ///
     /// The wake goes out through the ordinary mailbox path, so the guest's
-    /// parked task re-polls and observes `Ready`. A sleep whose operation the
-    /// guest already dropped (it cancelled the timer, or the task was dropped)
-    /// is *not* woken: there is nothing left to re-poll, and an unconditional
-    /// wake would keep a cancelled timer churning the reactor.
-    pub(crate) fn complete_sleep(&self, request: &SleepRequest) {
+    /// parked task re-polls and observes its completion: `Ready` for a sleep,
+    /// a typed timeout for a host-queue receive. A deadline whose operation
+    /// the guest already dropped, or that already completed another way (a
+    /// sender completed the receive, a poll observed the deadline, or the
+    /// operation sits in the other wait kind), is a no-op: the recorded state
+    /// is left untouched and no wake goes out. The operation's real
+    /// completion stands; overwriting it would, for a receive completed by a
+    /// sender, retroactively report a timeout for an item the guest already
+    /// consumed — with any handed-off region ownership already transferred.
+    pub(crate) fn complete_deadline(&self, request: &SleepRequest) {
         let completed = {
             let mut operations = self.operations.lock();
             match operations.get_mut(&request.operation_id) {
-                Some(operation) => {
-                    operation.state = crate::hostcall::HostOperationState::Ready(
-                        selium_abi::HostcallOutput::Empty,
-                    );
-                    true
-                }
+                Some(operation) => match (&operation.state, request.completion) {
+                    (
+                        crate::hostcall::HostOperationState::SleepWait { .. },
+                        TimerCompletion::Sleep,
+                    ) => {
+                        operation.state = crate::hostcall::HostOperationState::Ready(
+                            selium_abi::HostcallOutput::Empty,
+                        );
+                        true
+                    }
+                    (
+                        crate::hostcall::HostOperationState::HostQueueRecvWait { .. },
+                        TimerCompletion::HostQueueRecvTimeout,
+                    ) => {
+                        operation.state =
+                            crate::hostcall::HostOperationState::Failed(selium_abi::AbiError::new(
+                                selium_abi::AbiErrorCode::Timeout,
+                                "host queue recv timed out",
+                            ));
+                        true
+                    }
+                    // The deadline is stale: the operation already completed
+                    // (or failed) another way, so leave its state untouched
+                    // and deliver no wake.
+                    _ => false,
+                },
                 None => false,
             }
         };
@@ -217,14 +284,14 @@ impl Runtime {
 }
 
 /// The driver loop: park until the earliest deadline, then complete every
-/// sleep that came due.
+/// deadline that came due.
 fn drive(queue: Arc<DeadlineQueue>, runtime: WeakRuntime) {
     while let Some(due) = queue.take_due() {
         for request in due {
             let Some(runtime) = runtime.upgrade() else {
                 return;
             };
-            runtime.complete_sleep(&request);
+            runtime.complete_deadline(&request);
         }
     }
 }
@@ -245,6 +312,7 @@ mod tests {
             operation_id: 1,
             process_id: 7,
             task_id: 1,
+            completion: TimerCompletion::Sleep,
         });
 
         let start = Instant::now();
@@ -270,6 +338,7 @@ mod tests {
             operation_id: 2,
             process_id: 9,
             task_id: 1,
+            completion: TimerCompletion::Sleep,
         });
 
         let due = driver
@@ -278,5 +347,23 @@ mod tests {
             .expect("driver is running");
         assert_eq!(due.len(), 1);
         assert_eq!(due.first().map(|request| request.operation_id), Some(2));
+    }
+
+    // scenario: selium-runtime/timer-driver-startup-is-loud/timer-driver-spawn-failure-fails-bootstrap
+    #[test]
+    fn injected_timer_driver_spawn_failure_fails_bootstrap() {
+        let runtime = crate::Runtime::default();
+        runtime.inject_timer_driver_spawn_failure(true);
+        let error = runtime
+            .bootstrap_system_guests(crate::RuntimeConfig::default())
+            .expect_err("bootstrap must fail when the timer driver cannot start");
+        assert!(
+            matches!(error, crate::Error::TimerDriverStart(_)),
+            "expected the typed timer-driver error, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("timer driver"),
+            "the error must name the timer driver: {error}"
+        );
     }
 }

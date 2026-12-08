@@ -17,13 +17,10 @@ impl GuestMailbox {
         let memory = self.lock()?;
         let head = load(self.cell(&memory, selium_abi::mailbox::HEAD_OFFSET)?);
         let tail = load(self.cell(&memory, selium_abi::mailbox::TAIL_OFFSET)?);
-        // Full-check: the ring holds `CAPACITY` slots. In multithreaded mode
-        // wakes can accumulate while every worker is busy, so a full ring must
-        // not overwrite unread entries — that would silently lose the wakes of
-        // the clobbered slots. Skip the ring write instead; the wake is still
-        // delivered on the multithreaded path by the parking-word bump and the
-        // wake-word notify (a cooperative guest drains inline, so its ring
-        // never backs up).
+        // Full-check: the ring holds `CAPACITY` slots. Only cooperative guests
+        // use the ring, and a cooperative guest drains inline, so it cannot
+        // back up. A pooled guest uses the lossless wake bitmap instead, so
+        // skipping here is never a dropped wake.
         if tail.wrapping_sub(head) as usize >= selium_abi::mailbox::CAPACITY {
             return Ok(());
         }
@@ -40,17 +37,38 @@ impl GuestMailbox {
         Ok(())
     }
 
-    /// Bumps `task_id`'s host-visible parking word in the ABI mailbox, the
-    /// per-task wake signal multithreaded guests observe (see the
-    /// channel-wake-wait spec: the host notifies the parked task's parking
-    /// word). Best-effort: task ids beyond the parking-word table fall back
-    /// to the ring wake path alone.
-    pub(crate) fn bump_task_parking_word(&self, task_id: TaskId) -> wasmtiny::runtime::Result<()> {
-        let Some(offset) = selium_abi::mailbox::parking_word_offset(task_id) else {
-            return Ok(());
-        };
+    /// Sets `task_id`'s bit in the pooled wake bitmap.
+    ///
+    /// The bitmap is the lossless carrier for a worker-pooled guest: the guest
+    /// atomically takes it on each pass and wakes every live task whose bucket
+    /// was set. Repeated wakes for one task coalesce (a task polls once after
+    /// its last wake), and a bucket collision only costs a spurious poll.
+    pub(crate) fn set_wake_bit(&self, task_id: TaskId) -> wasmtiny::runtime::Result<()> {
         let memory = self.lock()?;
-        fetch_add(self.cell(&memory, offset)?);
+        let offset = selium_abi::mailbox::wake_bit_word_offset(task_id);
+        let mask = selium_abi::mailbox::wake_bit_mask(task_id);
+        fetch_or(self.cell(&memory, offset)?, mask);
+        Ok(())
+    }
+
+    /// Sets the bit of the **region** that advanced in the pooled wake
+    /// bitmap.
+    ///
+    /// A generation advance is addressed to the region, not to a task: the
+    /// guest wakes every generation waiter it holds on any region hashing to
+    /// the set bucket, through the waker each waiter stored. Delivery
+    /// therefore never depends on recovering the parked task's identity,
+    /// which a future adapter's waker does not carry and which the pooled
+    /// guest deliberately keeps no ambient task to recover. See
+    /// [`selium_abi::mailbox::region_wake_bucket`].
+    pub(crate) fn set_region_wake_bit(
+        &self,
+        region_id: selium_abi::SharedResourceId,
+    ) -> wasmtiny::runtime::Result<()> {
+        let memory = self.lock()?;
+        let offset = selium_abi::mailbox::region_wake_bit_word_offset(region_id);
+        let mask = selium_abi::mailbox::region_wake_bit_mask(region_id);
+        fetch_or(self.cell(&memory, offset)?, mask);
         Ok(())
     }
 
@@ -141,6 +159,12 @@ impl GuestMailbox {
 fn fetch_add(cell: *const AtomicU32) -> u32 {
     // SAFETY: `cell` points to a valid AtomicU32 within the guest's memory.
     unsafe { (*cell).fetch_add(1, Ordering::AcqRel) }
+}
+
+/// Atomic fetch-or on a mailbox cell (a bitmap word).
+fn fetch_or(cell: *const AtomicU32, mask: u32) -> u32 {
+    // SAFETY: `cell` points to a valid AtomicU32 within the guest's memory.
+    unsafe { (*cell).fetch_or(mask, Ordering::AcqRel) }
 }
 
 /// Atomic load of a mailbox cell (acquire), synchronising with the guest's

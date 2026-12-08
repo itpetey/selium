@@ -14,9 +14,8 @@
 //! The identity is encoded as an opaque, self-describing byte payload and
 //! attached to every stream handoff as `HostQueueSend` metadata.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use parking_lot::Mutex;
 use quinn::{
     ServerConfig, TransportConfig,
     crypto::rustls::QuicServerConfig,
@@ -178,13 +177,20 @@ impl ClientAnchorSet {
     /// certificate). The change takes effect for the next handshake.
     pub fn replace(&self, anchors: Vec<(String, CertificateDer<'static>)>) -> Result<(), TlsError> {
         let inner = AnchorInner::build(anchors)?;
-        *self.inner.lock() = inner;
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = inner;
         Ok(())
     }
 
     /// Returns the current endpoint-global union client verifier.
     fn current_union(&self) -> Arc<dyn ClientCertVerifier> {
-        self.inner.lock().union.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .union
+            .clone()
     }
 
     /// Derives the authenticated identity for a `quinn::Connection`.
@@ -204,6 +210,7 @@ impl ClientAnchorSet {
         let tenant = self
             .inner
             .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .anchors
             .iter()
             .find(|anchor| anchor.verifies(leaf, intermediates))

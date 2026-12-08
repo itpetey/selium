@@ -292,6 +292,7 @@ impl ForwardSession for ShmSession {
                     .request(request)
                     .await
                     .map_err(|error| ForwardError::Send(error.to_string()))?;
+                selium_guest::debug!("http-connector: reply received");
                 out.emit(ReplyEvent::Complete(response)).await
             }
             ShmSession::Stream(mut client) => {
@@ -408,6 +409,14 @@ async fn dispatch_loop<R, F>(
                     }
                 };
 
+                // Per-request records are `debug!`: the SDK discards them at
+                // its default `Info` level, so the data path carries no log
+                // cost unless a deployment raises `log::set_max_level`.
+                selium_guest::debug!(
+                    "http-connector: request {} {}",
+                    request.method,
+                    request.uri
+                );
                 let tag = next_seq;
                 next_seq += 1;
 
@@ -430,6 +439,11 @@ async fn dispatch_loop<R, F>(
                     }
                 };
 
+                selium_guest::debug!(
+                    "http-connector: resolved {} -> {}",
+                    request.uri,
+                    target.uri
+                );
                 let session = match factory.connect(&target).await {
                     Ok(session) => session,
                     Err(error) => {
@@ -447,6 +461,7 @@ async fn dispatch_loop<R, F>(
                     }
                 };
 
+                selium_guest::debug!("http-connector: forwarding to {}", target.uri);
                 inflight += 1;
                 let out = reply_tx.clone();
                 pumps.push(pump(session, tag, request, out));

@@ -53,6 +53,7 @@ fn deploy_probe_descriptor(module_bytes: Vec<u8>, child_module: Vec<u8>) -> Syst
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -78,6 +79,7 @@ fn deploy_spawns_from_a_durable_slice_across_restart() {
             state_dir: state.config_dir(),
         })
         .expect("bootstrap system guests");
+    spine_common::assert_system_guests_pooled(&runtime, &report);
 
     let probe = find(&report, "deploy-probe");
     // Waited, not drained: the probe parks on its blob-store and store RPCs,

@@ -1,4 +1,4 @@
-use selium_abi::{HostQueueDescriptor, HostcallOutput, HostcallRequest};
+use selium_abi::{AbiErrorCode, HostQueueDescriptor, HostcallOutput, HostcallRequest};
 
 use crate::{
     GuestError, Result,
@@ -184,11 +184,19 @@ impl ResourceListener {
     /// other process are refused (attach-then-close) and never surfaced.
     pub async fn recv(&self) -> Result<IncomingConnection> {
         loop {
-            let incoming = match hostcall_async(HostcallRequest::HostQueueRecv {
+            let output = match hostcall_async(HostcallRequest::HostQueueRecv {
                 local_id: self.descriptor.local_id,
             })
-            .await?
+            .await
             {
+                Ok(output) => output,
+                // A parked receive completes at its driven deadline with a
+                // typed timeout when no connection arrived. That is "nothing
+                // yet", not a listener failure: re-arm and keep waiting.
+                Err(error) if error.abi_code() == Some(AbiErrorCode::Timeout) => continue,
+                Err(error) => return Err(error),
+            };
+            let incoming = match output {
                 HostcallOutput::ConnectionInfo {
                     client_process_id,
                     value,

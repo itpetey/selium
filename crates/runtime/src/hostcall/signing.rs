@@ -27,6 +27,7 @@ impl Runtime {
         let cert_der = keyring
             .sign_tenant_ca(&tenant)
             .map_err(|error| AbiError::new(AbiErrorCode::Internal, error.to_string()))?;
+        self.observe_readiness(process_id, crate::ReadinessTrigger::CertificateIssued);
         Ok(HostOperationState::Ready(HostcallOutput::Certificate(
             cert_der,
         )))

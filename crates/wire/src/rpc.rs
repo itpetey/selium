@@ -140,20 +140,20 @@ where
         }
 
         let region_id = self.reply_reader.inner().region_id();
-        let mut last_generation = self.reply_reader.generation().unwrap_or(0).wrapping_sub(1);
+        let mut last_generation = self.reply_reader.generation().unwrap_or(0);
 
         loop {
-            let current_generation = self.reply_reader.generation().unwrap_or(0);
-
-            if current_generation != last_generation {
-                last_generation = current_generation;
-
-                match try_read_reply::<Rep, M>(&mut self.reply_reader, correlation) {
-                    Ok(Some(reply)) => return Ok(reply),
-                    Ok(None) => {}
-                    Err(RpcError::BufferEmpty) => {}
-                    Err(e) => return Err(e),
+            // Always attempt a read first: a reply may already be in the ring
+            // (and a fresh ring's generation starts at zero, so a
+            // `generation - 1` sentinel would wrap to `u64::MAX` and turn the
+            // wait below into a self-wake spin).
+            match try_read_reply::<Rep, M>(&mut self.reply_reader, correlation) {
+                Ok(Some(reply)) => {
+                    return Ok(reply);
                 }
+                Ok(None) => {}
+                Err(RpcError::BufferEmpty) => {}
+                Err(e) => return Err(e),
             }
 
             if self.reply_reader.poll_peer_closed()? {
@@ -162,6 +162,7 @@ where
 
             if region_id != 0 {
                 crate::generation_wait(&mut self.reply_reader, last_generation).await;
+                last_generation = self.reply_reader.generation().unwrap_or(last_generation);
             }
         }
     }

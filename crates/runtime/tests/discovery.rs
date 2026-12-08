@@ -22,7 +22,7 @@ use selium_abi::{
     RegionProt, ResourceClass, ResourceKind, ResourceSelector,
 };
 use selium_runtime::{Runtime, RuntimeConfig, SystemGuestArg, SystemGuestDescriptor};
-use selium_service::{DiscoveryRequest, FlatMsg};
+use selium_service::DiscoveryRequest;
 use selium_shm::{Channel, transport::ShmTransport};
 use selium_wire::{framed::FramedRead, pubsub::Subscriber};
 
@@ -86,7 +86,13 @@ fn discovery_bootstrap_slice_end_to_end() {
             ],
             state_dir: None,
         })
-        .expect("bootstrap system guests");
+        .unwrap_or_else(|error| {
+            panic!(
+                "bootstrap system guests: {error}; activity: {:#?}",
+                runtime.activity_log()
+            )
+        });
+    spine_common::assert_system_guests_pooled(&runtime, &report);
 
     // All guests should be in the report.
     assert_eq!(report.guests.len(), 2);
@@ -105,6 +111,16 @@ fn discovery_bootstrap_slice_end_to_end() {
     // There is no readiness gate and no GuestReady activity; the probe's own
     // log and the Tier-1 flow below are the convergence evidence.
     let _ = discovery_guest;
+
+    // The discovery guest must finish its own boot before it can accept the
+    // probe's rendezvous: wait for its explicit boot milestone first, so a
+    // failure is attributed to the serving guest rather than the client.
+    let discovery_messages = spine_common::wait_for_logs(
+        &runtime,
+        discovery_guest.process_id,
+        &[("discovery: route table created", 1)],
+        spine_common::CONVERGENCE_BOUND,
+    );
 
     // --- Drain probe log and verify the guest ran ---
     // The probe is short-lived: a reaped guest's frames are drained into its
@@ -128,7 +144,6 @@ fn discovery_bootstrap_slice_end_to_end() {
     );
 
     // --- Drain discovery log to confirm wiring ---
-    let discovery_messages = drain_log_messages(&runtime, discovery_guest.process_id);
     assert!(
         discovery_messages
             .iter()
@@ -210,6 +225,7 @@ fn discovery_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: true,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -239,6 +255,7 @@ fn discovery_probe_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         // Declares a protocol handler; the host provisions the handler claim
         // and the guest publishes the route itself.
         handlers: vec!["sel-probe".to_string()],
@@ -273,22 +290,6 @@ fn drain_feed_registrations(
         }
     }
     uris
-}
-
-fn drain_log_messages(runtime: &Runtime, process_id: u64) -> Vec<String> {
-    let frames = runtime
-        .kernel()
-        .processes()
-        .drain_log_channel(process_id)
-        .expect("drain log channel");
-    frames
-        .iter()
-        .map(|frame| {
-            selium_service::log::LogRecord::decode(frame)
-                .expect("decode log record")
-                .message
-        })
-        .collect()
 }
 
 #[expect(clippy::panic, reason = "feed read errors in test indicate a bug")]

@@ -272,6 +272,7 @@ fn spawn_guest(runtime: &Runtime, name: &str) -> u64 {
                 )],
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             state_dir: None,
@@ -298,6 +299,7 @@ fn timer_probe_descriptor() -> SystemGuestDescriptor {
         )],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }

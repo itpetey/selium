@@ -25,7 +25,7 @@ mod spine_common;
 /// Boots discovery, the store, and the control plane against the given state
 /// root.
 fn bootstrap(runtime: &Runtime, state: &spine_common::StateRoot) -> BootstrapReport {
-    runtime
+    let report = runtime
         .bootstrap_system_guests(RuntimeConfig {
             start_discovery: true,
             system_guests: vec![
@@ -35,7 +35,9 @@ fn bootstrap(runtime: &Runtime, state: &spine_common::StateRoot) -> BootstrapRep
             ],
             state_dir: state.config_dir(),
         })
-        .expect("bootstrap system guests")
+        .expect("bootstrap system guests");
+    spine_common::assert_all_pooled(runtime, &report);
+    report
 }
 
 #[expect(clippy::panic, reason = "test helper panics on an unknown guest name")]
@@ -204,6 +206,7 @@ fn control_plane_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -231,6 +234,7 @@ fn control_probe_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -270,6 +274,7 @@ fn discovery_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: true,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }

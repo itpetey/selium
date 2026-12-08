@@ -64,6 +64,18 @@ pub use selium_wire::{
 };
 pub use tracing::{debug, error, info, trace, warn};
 
+/// Returns whether the host has requested this guest process to stop.
+///
+/// Test and diagnostic fixtures use it to leave a synchronous section that
+/// makes no hostcall (a CPU-bound pass, a spin) when the process is being
+/// torn down, so a stopped pool joins without waiting out its stop budget.
+/// Ordinary guests never need it: an async guest observes the stop when its
+/// parked workers are woken, and the executor returns from the worker entry.
+#[doc(hidden)]
+pub fn stop_requested() -> bool {
+    platform::stop_requested()
+}
+
 pub mod args;
 mod async_runtime;
 mod client_session;

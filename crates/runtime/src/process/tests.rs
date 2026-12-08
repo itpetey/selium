@@ -34,6 +34,7 @@ fn activity_log_and_metering_are_projected() {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn guest");
@@ -101,6 +102,7 @@ fn cleanup_failed_process_preserves_co_owners() {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn owner-a");
@@ -118,6 +120,7 @@ fn cleanup_failed_process_preserves_co_owners() {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn owner-b");
@@ -269,6 +272,7 @@ fn completed_entrypoint_poll_reaps_process() {
             grants: Vec::new(),
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn guest");
@@ -295,11 +299,12 @@ fn completed_entrypoint_poll_reaps_process() {
     );
 }
 
-/// Task 4.2: many threads deliver wakes to one guest concurrently.
+/// Task 4.2: many threads deliver wakes to one cooperative guest concurrently.
 /// The ring is bounded (`CAPACITY` slots), so with no consumer draining it
 /// the first `CAPACITY` wakes fill it and the rest are skipped rather than
 /// overwriting unread wakes; the concurrent enqueues must never tear the
-/// tail counter (it advances to exactly `CAPACITY`).
+/// tail counter (it advances to exactly `CAPACITY`). Pooled guests do not use
+/// this ring — their wake bitmap is asserted below.
 #[test]
 fn concurrent_wake_delivery_never_loses_wakes() {
     let runtime = Arc::new(Runtime::default());
@@ -324,8 +329,8 @@ fn concurrent_wake_delivery_never_loses_wakes() {
 
     // With no consumer, the ring fills to exactly `CAPACITY`: the tail
     // advances by one per successful enqueue and then stops (further wakes
-    // are skipped, not overwritten — the multithreaded notify path still
-    // delivers them). Concurrent enqueues must not tear or over-advance it.
+    // are skipped, not overwritten). Concurrent enqueues must not tear or
+    // over-advance it.
     let mailboxes = runtime.mailboxes.lock();
     let mb = mailboxes.get(&pid).expect("mailbox registered");
     let tail = mb
@@ -339,6 +344,34 @@ fn concurrent_wake_delivery_never_loses_wakes() {
         selium_abi::mailbox::CAPACITY,
         "a full ring must stop enqueuing rather than overwrite unread wakes"
     );
+}
+
+/// The pooled carrier is a lossless bitmap: more distinct wakes than the ring
+/// held must set every bucket, and repeated wakes for one task coalesce to one
+/// bit.
+#[test]
+fn pooled_wake_bitmap_is_lossless_and_coalescing() {
+    let runtime = Runtime::default();
+    let pid: ProcessId = 11;
+    let mailbox = install_scratch_mailbox(&runtime, pid);
+
+    let mut bits = 0;
+    for task in 1..=200_u32 {
+        mailbox.set_wake_bit(task).expect("set wake bit");
+    }
+    // Repeated wakes for one task coalesce into its single bit.
+    mailbox.set_wake_bit(7).expect("repeat wake bit");
+    mailbox.set_wake_bit(7).expect("repeat wake bit");
+
+    let memory = mailbox.memory.lock().expect("memory lock");
+    for index in 0..selium_abi::mailbox::WAKE_BITS_WORDS {
+        let offset = selium_abi::mailbox::wake_bit_word(index) as u32;
+        bits += memory
+            .read_u32(offset)
+            .expect("read bitmap word")
+            .count_ones();
+    }
+    assert_eq!(bits, 200, "every distinct task must keep its pending bit");
 }
 
 /// The budget window is aligned to wall-clock minutes, matching the
@@ -411,6 +444,7 @@ fn delegate_grants_admits_namespace_root() {
         )],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     });
     assert!(
@@ -434,6 +468,7 @@ fn delegate_grants_admits_namespace_root() {
         )],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     });
     assert!(
@@ -459,6 +494,7 @@ fn delegate_grants_requires_a_tenant_selector() {
         grants: vec![CapabilityGrant::new(Capability::DelegateGrants, Vec::new())],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     });
     assert!(
@@ -482,6 +518,7 @@ fn delegate_grants_requires_a_tenant_selector() {
         )],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     });
     assert!(admitted.is_ok(), "tenant-scoped DelegateGrants is admitted");
@@ -542,6 +579,7 @@ fn metering_tick_projects_engine_instructions_and_linear_pages() {
             )],
             tenant: Some("acme".to_string()),
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn metered guest");
@@ -692,6 +730,7 @@ fn parked_entrypoint_poll_keeps_process_resident() {
             grants: Vec::new(),
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn guest");
@@ -734,6 +773,7 @@ fn poll_feeds_engine_instruction_meter() {
             grants: Vec::new(),
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn polled guest");
@@ -783,6 +823,7 @@ fn repeated_stop_cycles_leave_no_loaded_guests() {
                 grants: Vec::new(),
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             })
             .expect("spawn guest");
@@ -873,6 +914,7 @@ fn spawn_busy_guest(runtime: &Runtime, iterations: u32) -> ProcessId {
             )],
             tenant: Some("acme".to_string()),
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn budgeted guest")
@@ -892,6 +934,7 @@ fn spawn_tenant_guest(runtime: &Runtime, name: &str, tenant: &str) -> selium_abi
             grants: Vec::new(),
             tenant: Some(tenant.to_string()),
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn guest")
@@ -1048,6 +1091,7 @@ fn trapped_poll_is_recorded_and_reaps_process() {
             grants: Vec::new(),
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn guest");
@@ -1126,6 +1170,64 @@ fn wake_while_guard_held_is_not_lost() {
     runtime.poll_guest_until_stalled(pid);
 }
 
+/// A freed region's wait registrations are dropped: its id never advances
+/// again, so a registration that outlived its waiter would otherwise sit in
+/// the table for the runtime's life.
+// scenario: channel-wake-wait/cross-process-wait-registration/freed-region-drops-its-registrations
+#[test]
+fn freeing_a_region_drops_its_wait_registrations() {
+    let runtime = Runtime::default();
+    let process_id: ProcessId = 4246;
+    let region_id = 9007;
+    let _mailbox = install_scratch_mailbox(&runtime, process_id);
+    runtime.record_process_pooled(process_id, true);
+
+    runtime.register_wait(process_id, 0, region_id);
+    runtime.register_wait(process_id, 0, 9008);
+    assert_eq!(runtime.wait_registrations().len(), 2, "precondition");
+
+    runtime.drop_waits_for_region(region_id);
+
+    let remaining = runtime.wait_registrations();
+    assert_eq!(
+        remaining,
+        vec![(process_id, 0, 9008)],
+        "only the freed region's registrations are dropped"
+    );
+}
+
+/// A stopped process's wait registrations are dropped: it can never re-poll,
+/// so later advances would otherwise keep signalling a dead process.
+#[test]
+fn a_stopped_process_leaves_no_wait_registrations() {
+    let runtime = Runtime::default();
+    let guest = runtime
+        .spawn_system_guest(SystemGuestDescriptor {
+            name: "waiter".to_string(),
+            module_id: "waiter-module".to_string(),
+            module_bytes: wat::parse_str("(module (memory 1) (func (export \"main\")))")
+                .expect("compile waiter module"),
+            entrypoint: "main".to_string(),
+            arguments: Vec::new(),
+            grants: vec![],
+            tenant: None,
+            discovery_service: false,
+            readiness_milestones: Vec::new(),
+            handlers: Vec::new(),
+        })
+        .expect("spawn waiter guest");
+
+    runtime.register_wait(guest.process_id, 1, 9009);
+    assert_eq!(runtime.wait_registrations().len(), 1, "precondition");
+
+    runtime.stop_process(guest.process_id).expect("stop waiter");
+
+    assert!(
+        runtime.wait_registrations().is_empty(),
+        "a stopped process must leave no wait registrations behind"
+    );
+}
+
 // --- Spec traceability (scripts/check-traceability.sh) -------------------
 // These tests are the evidence for the `selium-runtime` scenarios. One scenario may
 // be claimed by several tests; the annotation lives next to the evidence.
@@ -1133,3 +1235,222 @@ fn wake_while_guard_held_is_not_lost() {
 // --- Spec traceability (scripts/check-traceability.sh) -------------------
 // These tests are the evidence for the `route-claims` scenarios. One scenario may
 // be claimed by several tests; the annotation lives next to the evidence.
+
+// --- Pooled wake-carrier regressions --------------------------------------
+
+/// A generation advance for a pooled process is addressed to the **region**
+/// that moved in the lossless wake bitmap, never to a task and never on the
+/// cooperative ring — **including while the process is not yet in
+/// `loaded_guests`** (the pooled entrypoint window: the mailbox is
+/// registered and generation waits park during the entrypoint pass, but the
+/// guest is only inserted — and its worker pool only started — afterwards).
+/// The pooled carrier is selected from the spawn-time probe record, so a
+/// wake born in that window cannot be misrouted onto a ring the pooled guest
+/// never drains — a permanently lost wake.
+// scenario: guest-worker-pool/wake-delivery-by-notify/a-pooled-guest-wake-never-takes-the-cooperative-ring
+// scenario: channel-wake-wait/cross-thread-wake-delivery/wake-carrier-follows-the-spawn-time-execution-mode
+#[test]
+fn a_pooled_process_receives_generation_wakes_through_the_bitmap_even_before_it_is_loaded() {
+    let runtime = Runtime::default();
+    let process_id: ProcessId = 4242;
+    let task_id = 7;
+    let region_id = 9001;
+    let mailbox = install_scratch_mailbox(&runtime, process_id);
+    // The spawn-time probe record — deliberately WITHOUT any loaded guest:
+    // the process is in its entrypoint window.
+    runtime.record_process_pooled(process_id, true);
+
+    runtime.register_wait(process_id, task_id, region_id);
+    runtime.note_generation_advance(region_id, 2);
+
+    let memory = mailbox.memory.lock().expect("memory lock");
+    let base = mailbox.base;
+    let bitmap_word = memory
+        .read_u32(base + selium_abi::mailbox::region_wake_bit_word_offset(region_id) as u32)
+        .expect("read bitmap word");
+    assert_ne!(
+        bitmap_word & selium_abi::mailbox::region_wake_bit_mask(region_id),
+        0,
+        "the pooled carrier must set the advanced region's wake bit"
+    );
+    assert_ne!(
+        memory
+            .read_u32(base + selium_abi::mailbox::WAKE_WORD_OFFSET as u32)
+            .expect("read wake word"),
+        0,
+        "the pooled carrier must bump the shared wake word"
+    );
+    // And the cooperative ring was never written: a pooled guest never
+    // drains it, so a ring entry would be a permanently lost wake.
+    assert_eq!(
+        memory
+            .read_u32(base + selium_abi::mailbox::TAIL_OFFSET as u32)
+            .expect("read ring tail"),
+        0,
+        "a pooled process must never receive a ring wake"
+    );
+    assert!(
+        runtime.wait_registry.lock().is_empty(),
+        "a delivered wake must not leave the registration behind"
+    );
+}
+
+/// A kernel queue handoff with no tracked per-task waiter (for example an
+/// accept arriving while the guest is between receives) must still wake a
+/// pooled guest: the fallback bumps the shared wake word so a worker re-checks
+/// the queue. Polling the reactor instead — the cooperative fallback — is a
+/// no-op for a pooled guest and would lose the handoff.
+// scenario: channel-wake-wait/cross-thread-wake-delivery/queue-handoff-without-a-tracked-waiter-wakes-a-pooled-pool
+#[test]
+fn a_queue_handoff_without_a_tracked_waiter_wakes_a_pooled_pool() {
+    let runtime = Runtime::default();
+    let process_id: ProcessId = 4243;
+    let mailbox = install_scratch_mailbox(&runtime, process_id);
+    runtime.record_process_pooled(process_id, true);
+    let queue_local_id = 55;
+    runtime.register_queue_waiter(queue_local_id, process_id);
+    // No `HostQueueRecvWait` operation tracks this queue.
+
+    runtime.wake_queue_waiter(queue_local_id);
+
+    let memory = mailbox.memory.lock().expect("memory lock");
+    assert_ne!(
+        memory
+            .read_u32(mailbox.base + selium_abi::mailbox::WAKE_WORD_OFFSET as u32)
+            .expect("read wake word"),
+        0,
+        "the pooled fallback must bump the shared wake word"
+    );
+    assert_eq!(
+        memory
+            .read_u32(mailbox.base + selium_abi::mailbox::TAIL_OFFSET as u32)
+            .expect("read ring tail"),
+        0,
+        "a pooled process must never receive a ring wake"
+    );
+}
+
+/// A pooled guest's generation wait registered without a task id — a future
+/// adapter's waker, which the guest cannot attribute on the pooled build —
+/// is still reached: the registration only has to name the region, and the
+/// advance sets the region's bucket. Delivery does not depend on the task.
+// scenario: channel-wake-wait/cross-process-wait-registration/a-waiter-the-guest-cannot-attribute-is-still-reached
+// scenario: guest-worker-pool/wake-delivery-by-notify/a-generation-wake-reaches-a-waiter-whose-task-is-not-named
+#[test]
+fn an_unattributed_generation_wait_on_a_pooled_process_is_reached_by_its_region() {
+    let runtime = Runtime::default();
+    let process_id: ProcessId = 4244;
+    let region_id = 9003;
+    let mailbox = install_scratch_mailbox(&runtime, process_id);
+    runtime.record_process_pooled(process_id, true);
+
+    // Task 0: the guest could name no task for this wait.
+    runtime.register_wait(process_id, 0, region_id);
+    runtime.note_generation_advance(region_id, 2);
+
+    let memory = mailbox.memory.lock().expect("memory lock");
+    let base = mailbox.base;
+    let bitmap_word = memory
+        .read_u32(base + selium_abi::mailbox::region_wake_bit_word_offset(region_id) as u32)
+        .expect("read bitmap word");
+    assert_ne!(
+        bitmap_word & selium_abi::mailbox::region_wake_bit_mask(region_id),
+        0,
+        "an advance must set the region's bit even when no task was named"
+    );
+    assert_ne!(
+        memory
+            .read_u32(base + selium_abi::mailbox::WAKE_WORD_OFFSET as u32)
+            .expect("read wake word"),
+        0,
+        "the pooled carrier must bump the shared wake word"
+    );
+    assert!(
+        runtime.wait_registry.lock().is_empty(),
+        "a delivered wake must not leave the registration behind"
+    );
+}
+
+/// Several tasks of one pooled process waiting on the same region produce
+/// one region-addressed wake: the guest's own drain reaches each waiter
+/// through its stored waker, so the host neither names nor repeats per task.
+#[test]
+fn pooled_waiters_on_one_region_coalesce_into_one_region_wake() {
+    let runtime = Runtime::default();
+    let process_id: ProcessId = 4245;
+    let region_id = 9005;
+    let mailbox = install_scratch_mailbox(&runtime, process_id);
+    runtime.record_process_pooled(process_id, true);
+
+    for task_id in [3, 4, 5] {
+        runtime.register_wait(process_id, task_id, region_id);
+    }
+    runtime.note_generation_advance(region_id, 2);
+
+    let memory = mailbox.memory.lock().expect("memory lock");
+    let base = mailbox.base;
+    // Exactly one wake-word bump: one region wake, however many waiters.
+    assert_eq!(
+        memory
+            .read_u32(base + selium_abi::mailbox::WAKE_WORD_OFFSET as u32)
+            .expect("read wake word"),
+        1,
+        "one advance delivers one region wake per pooled process"
+    );
+    let bitmap_word = memory
+        .read_u32(base + selium_abi::mailbox::region_wake_bit_word_offset(region_id) as u32)
+        .expect("read bitmap word");
+    assert_ne!(
+        bitmap_word & selium_abi::mailbox::region_wake_bit_mask(region_id),
+        0,
+        "the region's bucket must be set"
+    );
+    assert!(
+        runtime.wait_registry.lock().is_empty(),
+        "every waiter's registration is consumed by the region wake"
+    );
+}
+
+/// A wake for a cooperative process rides the ring as before: the pooled
+/// record's absence selects the cooperative carrier, and the entry is
+/// delivered and consumed by the cooperative drain path.
+#[test]
+fn a_cooperative_process_still_receives_wakes_through_the_ring() {
+    let runtime = Runtime::default();
+    let process_id: ProcessId = 4243;
+    let task_id = 9;
+    let region_id = 9002;
+    let mailbox = install_scratch_mailbox(&runtime, process_id);
+    runtime.record_process_pooled(process_id, false);
+
+    runtime.register_wait(process_id, task_id, region_id);
+    runtime.note_generation_advance(region_id, 2);
+
+    let memory = mailbox.memory.lock().expect("memory lock");
+    let base = mailbox.base;
+    assert_eq!(
+        memory
+            .read_u32(base + selium_abi::mailbox::TAIL_OFFSET as u32)
+            .expect("read ring tail"),
+        1,
+        "the cooperative carrier must enqueue the task id"
+    );
+    assert_eq!(
+        memory
+            .read_u32(base + selium_abi::mailbox::RING_OFFSET as u32)
+            .expect("read ring slot"),
+        task_id,
+        "the enqueued wake must name the parked task"
+    );
+    assert_eq!(
+        memory
+            .read_u32(base + selium_abi::mailbox::WAKE_WORD_OFFSET as u32)
+            .expect("read wake word"),
+        0,
+        "the cooperative carrier must not bump the pooled wake word"
+    );
+    assert!(
+        runtime.wait_registry.lock().is_empty(),
+        "a delivered wake must not leave the registration behind"
+    );
+}

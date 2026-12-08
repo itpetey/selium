@@ -204,6 +204,7 @@ impl Runtime {
         self.attachable_by_resolution
             .lock()
             .insert((resource_class, resource_id), scope);
+        self.observe_readiness(process_id, crate::ReadinessTrigger::RouteReady);
         Ok(HostOperationState::Ready(HostcallOutput::Empty))
     }
 
@@ -409,6 +410,35 @@ impl Runtime {
     /// Cross-tenant handoffs move the quota reservation to the receiver under
     /// the receiver's tenant; the tier-1 registration is revoked by resource
     /// identity, so the registry revokes it under the tenant it recorded.
+    /// Completes a host-queue handoff into `receiver_pid`'s resource table.
+    ///
+    /// A guest-originated handoff (`sender_pid` is a live process) transfers
+    /// the sender's ownership of the region. A **kernel-originated** rendezvous
+    /// (`sender_pid == 0`: an accepted connection's stream region, which the
+    /// kernel created and holds outside the owner table) grants the region to
+    /// the receiver explicitly. Both are the documented implicit-ownership
+    /// transfer of the rendezvous pattern, and **every** completion path of a
+    /// receive must apply it — the immediate receive, the re-poll after a
+    /// park, and the completion by a sender's wake. They used to differ: only
+    /// the re-poll claimed kernel-originated regions, so a connection that
+    /// was already queued when the receiver's first receive ran left the
+    /// receiver without ownership, and its attach was denied.
+    ///
+    /// Only the kernel can send as process 0 (a guest's send carries its own
+    /// process id), so the explicit grant cannot be forged by a peer.
+    pub(super) fn hand_off_received_region(
+        &self,
+        receiver_pid: ProcessId,
+        sender_pid: ProcessId,
+        value: u64,
+    ) {
+        if sender_pid == 0 {
+            self.claim_shared_resource(receiver_pid, ResourceClass::SharedRegion, value);
+        } else {
+            self.transfer_region_ownership_on_recv(receiver_pid, sender_pid, value);
+        }
+    }
+
     pub(super) fn transfer_region_ownership_on_recv(
         &self,
         receiver_pid: ProcessId,

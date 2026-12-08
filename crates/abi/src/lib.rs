@@ -45,21 +45,34 @@ mod error;
 mod hostcall;
 /// Layout constants for the guest wake mailbox shared with the host.
 ///
-/// The mailbox carries two wake channels:
+/// The mailbox carries host→guest wake signals in one of two carriers,
+/// selected by the guest's execution mode:
 ///
 /// - The **ring** (cooperative guests): the host enqueues task ids into the
 ///   ring and the guest drains it during a reactor poll. Single-producer
 ///   (host) / single-consumer (guest) by construction. Both sides access the
 ///   ring words with atomics; the `FLAG_OFFSET` word is an advisory hint only
 ///   (pending is derived from `head != tail`).
-/// - The **parking-word area** (multithreaded guests): one shared `WAKE_WORD`
-///   plus one `u32` parking word per task id. A wake is delivered by bumping
-///   the target task's parking word and notifying, so a worker parked on the
-///   shared wake word resumes in place — the host never drives the guest's
-///   reactor as a unit. See `parking_word_offset`. Both the host and the guest
-///   bump parking/wake words with genuine atomic read-modify-writes (the guest
-///   never takes the host's memory lock), so the counter is never lost to a
-///   torn read-modify-write.
+/// - The **wake bitmap** (multithreaded guests): the same 128 bytes are 32
+///   words = 1024 buckets, addressed two ways. A *task* wake (a timer or
+///   host-queue completion, whose task id the guest named in its hostcall)
+///   sets the bucket of `task_id`; a *generation* wake (a peer or the kernel
+///   advanced a shared region) sets the bucket of the `region_id` that moved.
+///   The guest atomically takes the bitmap on each pass and, for every set
+///   bucket, wakes the live tasks that hash to it **and** every generation
+///   waiter it holds on a region that hashes to it. Generation wakes are
+///   region-addressed because the parked task's identity is not reliably
+///   recoverable — a future adapter's waker carries no task id, and a pooled
+///   guest has no sound per-worker ambient task — so delivery must not
+///   depend on it. A bitmap cannot overflow: repeated wakes coalesce, and a
+///   collision only costs a spurious poll. It replaces the ring for a pooled
+///   guest because the ring is a bounded queue and a full queue must not drop
+///   a wake. See [`wake_bucket`] and [`region_wake_bucket`].
+/// - One shared `WAKE_WORD` plus one `u32` parking word per task id. The host
+///   bumps and notifies the wake word so a worker parked on it resumes; the
+///   parking words are the guest-side mirror of each task's wake counter.
+///
+/// The host never reads a parking word; it is a guest-side counter mirror.
 pub mod mailbox {
     /// Byte offset of the ring head word.
     pub const HEAD_OFFSET: usize = 0;
@@ -72,22 +85,30 @@ pub mod mailbox {
     pub const TAIL_OFFSET: usize = 8;
     /// Byte offset of the ring capacity word.
     pub const CAPACITY_OFFSET: usize = 12;
-    /// Byte offset where ring slots begin.
+    /// Byte offset where ring slots (and, for a pooled guest, the wake bitmap)
+    /// begin.
     pub const RING_OFFSET: usize = 16;
-    /// Number of task wake slots in the mailbox ring.
+    /// Number of task wake slots in the mailbox ring; also the number of
+    /// 32-bit words in the pooled wake bitmap.
     pub const CAPACITY: usize = 32;
     /// Size in bytes of each mailbox slot.
     pub const SLOT_SIZE: usize = 4;
+    /// Byte offset of the pooled wake bitmap (it reuses the ring bytes).
+    pub const WAKE_BITS_OFFSET: usize = RING_OFFSET;
+    /// Number of 32-bit words in the pooled wake bitmap.
+    pub const WAKE_BITS_WORDS: usize = CAPACITY;
+    /// Number of buckets in the pooled wake bitmap (one bit per bucket).
+    pub const WAKE_BITS_COUNT: usize = WAKE_BITS_WORDS * 32;
     /// Byte offset of the shared wake word (multithreaded guests). Bumped and
-    /// notified whenever any task is enqueued or woken, so a worker parked on
-    /// this word resumes to re-check the run queue.
+    /// notified whenever any task is woken, so a worker parked on this word
+    /// resumes to re-check the run queue and the wake bitmap.
     pub const WAKE_WORD_OFFSET: usize = RING_OFFSET + CAPACITY * SLOT_SIZE;
     /// Byte offset where the per-task parking-word table begins. Each entry is
     /// one `u32` (see [`parking_word_offset`]).
     pub const PARK_WORDS_OFFSET: usize = WAKE_WORD_OFFSET + 4;
-    /// Number of per-task parking words. Task ids below this bound have a
-    /// host-reachable parking word; ids at or above it fall back to the ring
-    /// mailbox wake path.
+    /// Number of per-task parking words. Every task id hashes to a bitmap
+    /// bucket, so this table is a guest-side counter mirror, not a wake
+    /// carrier; ids at or above this bound have no mirrored word.
     pub const PARK_WORDS_CAPACITY: usize = 1024;
     /// Byte offset of the process-stop word. The host sets it to a nonzero
     /// value and notifies the shared wake word to make multithreaded workers
@@ -97,12 +118,56 @@ pub mod mailbox {
     /// Total mailbox byte length.
     pub const BYTE_LEN: usize = STOP_OFFSET + 4;
 
+    /// Returns `task_id`'s bucket in the pooled wake bitmap.
+    pub const fn wake_bucket(task_id: super::TaskId) -> usize {
+        task_id as usize % WAKE_BITS_COUNT
+    }
+
+    /// Returns `region_id`'s bucket in the pooled wake bitmap.
+    ///
+    /// A generation advance is addressed to the **region** that moved, not
+    /// to a task: the host cannot name the parked task when the guest's wait
+    /// was registered through a future adapter's waker, and the pooled guest
+    /// deliberately keeps no per-worker ambient task to recover it from. The
+    /// guest wakes every generation waiter it holds on any region hashing to
+    /// the set bucket, so delivery never depends on task identity. Task-id
+    /// and region-id buckets share the bitmap; a collision costs one
+    /// spurious re-poll on each side and loses nothing (see [`wake_bucket`]).
+    pub const fn region_wake_bucket(region_id: super::SharedResourceId) -> usize {
+        (region_id % WAKE_BITS_COUNT as u64) as usize
+    }
+
+    /// Returns the offset of `region_id`'s bitmap word.
+    pub const fn region_wake_bit_word_offset(region_id: super::SharedResourceId) -> usize {
+        WAKE_BITS_OFFSET + (region_wake_bucket(region_id) / 32) * SLOT_SIZE
+    }
+
+    /// Returns `region_id`'s mask within its bitmap word.
+    pub const fn region_wake_bit_mask(region_id: super::SharedResourceId) -> u32 {
+        1_u32 << (region_wake_bucket(region_id) % 32)
+    }
+
+    /// Returns the offset of `task_id`'s bitmap word.
+    pub const fn wake_bit_word_offset(task_id: super::TaskId) -> usize {
+        WAKE_BITS_OFFSET + (wake_bucket(task_id) / 32) * SLOT_SIZE
+    }
+
+    /// Returns `task_id`'s mask within its bitmap word.
+    pub const fn wake_bit_mask(task_id: super::TaskId) -> u32 {
+        1_u32 << (wake_bucket(task_id) % 32)
+    }
+
+    /// Returns the offset of bitmap word `index`.
+    pub const fn wake_bit_word(index: usize) -> usize {
+        WAKE_BITS_OFFSET + index * SLOT_SIZE
+    }
+
     /// Returns the byte offset of `task_id`'s parking word within the mailbox,
     /// or `None` when the task id is beyond [`PARK_WORDS_CAPACITY`].
     ///
-    /// The word is a `u32` that the host bumps (with an atomic fetch-add) and
-    /// notifies to resume a worker parked on the task; the guest's wake path
-    /// bumps the same word so both sides observe one consistent counter.
+    /// The word is the guest-side mirror of the task's wake counter; the guest
+    /// bumps it when it wakes the task. The host no longer writes it (the
+    /// bitmap is the carrier), so this is observability, not delivery.
     pub const fn parking_word_offset(task_id: super::TaskId) -> Option<usize> {
         let task_id = task_id as usize;
         if task_id < PARK_WORDS_CAPACITY {

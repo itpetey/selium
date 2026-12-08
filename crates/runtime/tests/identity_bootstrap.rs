@@ -78,6 +78,7 @@ fn identity_descriptor_grants_are_bootstrap_admissible() {
             grants: identity_grants(),
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("identity descriptor must be admissible at bootstrap");
@@ -117,6 +118,7 @@ fn stub_descriptor(
         grants,
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }

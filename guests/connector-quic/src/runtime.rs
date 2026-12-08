@@ -2,10 +2,11 @@
 //!
 //! quinn requires a runtime abstraction to spawn its endpoint driver and to
 //! create timers for loss detection and retransmit. Both are built on the
-//! guest's cooperative executor and the hostcall clock:
+//! guest executor and the hostcall clock:
 //!
-//! - `spawn` bridges quinn's `Send`-bound driver future onto the
-//!   single-threaded guest reactor.
+//! - `spawn` bridges quinn's `Send`-bound driver future onto the guest
+//!   executor (the worker pool on the connector's shipped build, the
+//!   cooperative reactor on a plain one).
 //! - `new_timer` produces a timer that sleeps via the `Sleep` hostcall
 //!   (through [`selium_guest::Timer`]) and reads `now` from the hostcall
 //!   monotonic clock.

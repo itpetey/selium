@@ -41,6 +41,7 @@ impl Runtime {
         // checks ownership under the HostQueue class, so claim both.
         self.claim_local_handle(process_id, ResourceClass::HostQueue, descriptor.local_id);
         self.claim_shared_resource(process_id, ResourceClass::TcpListener, descriptor.shared_id);
+        self.observe_readiness(process_id, crate::ReadinessTrigger::ListenerBound);
         Ok(HostOperationState::Ready(HostcallOutput::HostQueue(
             descriptor,
         )))
@@ -113,6 +114,7 @@ impl Runtime {
             ResourceClass::SharedRegion,
             descriptor.shared_id,
         );
+        self.observe_readiness(process_id, crate::ReadinessTrigger::ListenerBound);
         Ok(HostOperationState::Ready(HostcallOutput::SharedRegion(
             descriptor,
         )))

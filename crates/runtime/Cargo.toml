@@ -42,6 +42,7 @@ selium-identity = { path = "../../guests/identity" }
 selium-identity-onboard = { path = "../../integration/identity-onboard" }
 selium-service.workspace = true
 selium-store = { path = "../../guests/store" }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 wat.workspace = true
 
 [features]

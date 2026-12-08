@@ -23,7 +23,7 @@ use selium_abi::{
 use selium_runtime::{
     BootstrapReport, Runtime, RuntimeConfig, SystemGuestArg, SystemGuestDescriptor,
 };
-use selium_service::{DiscoveryRequest, FlatMsg};
+use selium_service::DiscoveryRequest;
 use selium_shm::{Channel, transport::ShmTransport};
 use selium_wire::{framed::FramedRead, pubsub::Subscriber};
 
@@ -114,6 +114,7 @@ pub(crate) fn bootstrap_probe(
         ],
         tenant: Some("probe".to_string()),
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers,
     };
 
@@ -155,6 +156,7 @@ pub(crate) fn bootstrap_probe_without_discovery(
         ],
         tenant: Some("probe".to_string()),
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     };
 
@@ -194,6 +196,7 @@ pub(crate) fn discovery_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescript
         ],
         tenant: None,
         discovery_service: true,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -215,21 +218,6 @@ pub(crate) fn drain_feed(
         }
     }
     events
-}
-
-/// Drains a process's log channel, returning nothing when it is already gone.
-pub(crate) fn drain_logs(runtime: &Runtime, process_id: u64) -> Vec<String> {
-    let Ok(frames) = runtime.kernel().processes().drain_log_channel(process_id) else {
-        return Vec::new();
-    };
-    frames
-        .iter()
-        .map(|frame| {
-            selium_service::log::LogRecord::decode(frame)
-                .expect("decode log record")
-                .message
-        })
-        .collect()
 }
 
 pub(crate) fn probe_wasm() -> Vec<u8> {
@@ -302,6 +290,7 @@ pub(crate) fn spawn_wake_probe(runtime: &Runtime, name: &str, mode: u64, region:
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .unwrap_or_else(|error| {
@@ -339,33 +328,16 @@ pub(crate) fn wait_for_exit(runtime: &Runtime, process_id: u64, timeout: Duratio
     panic!("process {process_id} did not exit within {timeout:?}");
 }
 
-/// Waits for a log line containing `needle`, returning every line seen.
+/// Waits for a log line containing `needle`, returning every mirrored line.
 pub(crate) fn wait_for_log(
     runtime: &Runtime,
     process_id: u64,
     needle: &str,
     timeout: Duration,
 ) -> Vec<String> {
-    let mut seen = Vec::new();
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        seen.extend(drain_logs(runtime, process_id));
-        // A guest that exits before its waiter observes the channel has its
-        // remaining frames drained into the `ProcessExited` activity record.
-        // Read it too, so a one-shot guest's last milestone stays observable.
-        if !runtime.is_guest_resident(process_id) {
-            for message in reaped_log_lines(runtime, process_id) {
-                if !seen.contains(&message) {
-                    seen.push(message);
-                }
-            }
-        }
-        if seen.iter().any(|message| message.contains(needle)) {
-            return seen;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("timed out waiting for {needle:?}; got {seen:?}");
+    // One shared mirror-backed implementation; the exit-path drain cannot race
+    // the observation because the record is retained after the channel closes.
+    super::common::wait_for_logs(runtime, process_id, &[(needle, 1)], timeout)
 }
 
 /// Waits until the feed carries an owner-keyed `ProcessGone` (or a `Revoke` of
@@ -446,6 +418,7 @@ fn bootstrap_probe_with_tenant(
         ],
         tenant,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers,
     };
 
@@ -463,16 +436,4 @@ fn process_id_of(report: &BootstrapReport, name: &str) -> u64 {
         .find(|guest| guest.name == name)
         .unwrap_or_else(|| panic!("bootstrap report contains guest {name}"))
         .process_id
-}
-
-/// Log summaries the reap path moved into the activity log for `process_id`.
-fn reaped_log_lines(runtime: &Runtime, process_id: u64) -> Vec<String> {
-    runtime
-        .activity_log()
-        .iter()
-        .filter(|event| {
-            event.process_id == Some(process_id) && event.kind == ActivityKind::ProcessExited
-        })
-        .map(|event| event.message.clone())
-        .collect()
 }

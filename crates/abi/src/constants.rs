@@ -54,7 +54,13 @@ pub const METADATA_MAX_BYTES: usize = 4096;
 /// status/length packing remains confined to polling, whose value is a `u32`.
 /// Version 3 replaces executable negotiation with the passive custom section
 /// below, so no guest code runs before its declared version is validated.
-pub const SELIUM_ABI_VERSION: u32 = 3;
+/// Version 4 gives the pooled mailbox a lossless wake bitmap in the ring's
+/// bytes (the ring remains the cooperative carrier).
+/// Version 5 addresses generation wakes in that bitmap by the **region** that
+/// advanced (bucket of `region_id`) alongside task wakes (bucket of
+/// `task_id`): delivery to a pooled guest's generation waiters no longer
+/// depends on naming the parked task.
+pub const SELIUM_ABI_VERSION: u32 = 5;
 /// Custom section containing the guest's ABI version as four little-endian
 /// bytes. The runtime reads this declaration from the module bytes without
 /// instantiating or executing guest code.

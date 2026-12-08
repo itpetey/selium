@@ -196,22 +196,33 @@ impl Runtime {
                 // The item left the queue and entered the receiving
                 // process's resource table: release its pipe slot.
                 self.release_queue_item(shared_id);
-                // Queue handoff: if the value matches a shared region
-                // owned by the sender, ownership TRANSFERS to the
-                // receiver (documented rendezvous pattern — the only
-                // place ownership moves implicitly, kernel-side),
-                // with the region's quota reservation following it.
-                self.transfer_region_ownership_on_recv(process_id, client_process_id, value);
+                // Queue handoff: the item's resource enters the receiver's
+                // table — transferred from a guest sender, granted
+                // explicitly when the kernel originated it (an accepted
+                // connection) — with the region's quota reservation
+                // following a transfer.
+                self.hand_off_received_region(process_id, client_process_id, value);
                 Ok(HostOperationState::Ready(HostcallOutput::ConnectionInfo {
                     client_process_id,
                     value,
                     metadata,
                 }))
             }
-            None => Ok(HostOperationState::HostQueueRecvWait {
-                local_id,
-                deadline: Instant::now() + Duration::from_secs(30),
-            }),
+            None => {
+                let override_ms = self
+                    .faults
+                    .queue_recv_timeout_ms
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let timeout_ms = if override_ms == 0 {
+                    crate::hostcall::HOST_QUEUE_RECV_TIMEOUT_MS
+                } else {
+                    override_ms
+                };
+                Ok(HostOperationState::HostQueueRecvWait {
+                    local_id,
+                    deadline: Instant::now() + Duration::from_millis(timeout_ms),
+                })
+            }
         }
     }
 
@@ -260,6 +271,7 @@ impl Runtime {
             ));
         }
         self.grant_attach_basis(process_id, &ResourceClass::HostQueue, resource_id)?;
+        self.observe_readiness(process_id, crate::ReadinessTrigger::ListenerBound);
         Ok(HostOperationState::Ready(HostcallOutput::SharedId(
             resource_id,
         )))
@@ -267,9 +279,10 @@ impl Runtime {
 
     fn wake_host_queue_waiters(&self, shared_id: u64) {
         let mut wakeups = Vec::new();
+        let mut stale_deadlines = Vec::new();
         {
             let mut operations = self.operations.lock();
-            for operation in operations.values_mut() {
+            for (operation_id, operation) in operations.iter_mut() {
                 let should_wake = matches!(
                     &operation.state,
                     HostOperationState::HostQueueRecvWait {
@@ -287,12 +300,12 @@ impl Runtime {
                     {
                         // The item left the queue: release its pipe slot.
                         self.release_queue_item(shared_id);
-                        // Queue handoff: mirror the ownership transfer performed
-                        // by the `poll_hostcall` completion path. Without this,
-                        // a receiver woken via `HostQueueSend` gets the value
-                        // but no authorisation basis to attach the handed-off
-                        // region (documented rendezvous pattern).
-                        self.transfer_region_ownership_on_recv(
+                        // Queue handoff: the same ownership completion as
+                        // every other receive path — the receiver gets the
+                        // value and the authorisation basis to attach the
+                        // handed-off resource (documented rendezvous
+                        // pattern).
+                        self.hand_off_received_region(
                             operation.process_id,
                             client_process_id,
                             value,
@@ -303,11 +316,23 @@ impl Runtime {
                                 value,
                                 metadata,
                             });
+                        // The receive completed here, so the deadline
+                        // `begin_hostcall` scheduled with the timer driver is
+                        // now stale: collect it for cancellation once the
+                        // operations lock is released.
+                        stale_deadlines.push(*operation_id);
                         if let Some(task_id) = operation.task_id {
                             wakeups.push((operation.process_id, task_id));
                         }
                     }
                 }
+            }
+        }
+        // Retire the stale deadline entries before waking, so the driver
+        // cannot later fire them into operations that already completed.
+        if let Some(driver) = self.timer_driver.get() {
+            for operation_id in stale_deadlines {
+                driver.cancel_operation(operation_id);
             }
         }
         for (process_id, task_id) in wakeups {

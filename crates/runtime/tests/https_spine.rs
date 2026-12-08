@@ -18,13 +18,16 @@
 //! cargo test -p selium-runtime --test https_spine -- --ignored
 //! ```
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use selium_abi::{Capability, CapabilityGrant, ResourceClass, ResourceSelector};
-use selium_runtime::{RuntimeConfig, SystemGuestArg, SystemGuestDescriptor};
+use selium_runtime::{
+    ReadinessMilestoneDeclaration, ReadinessTrigger, Runtime, RuntimeConfig, SystemGuestArg,
+    SystemGuestDescriptor,
+};
 use spine_common::{
     BRIDGE_CERT_PEM, SpinePortGuard, StateRoot, discovery_descriptor, read_wasm,
-    runtime_in_state_root, seed_tls_blob_store, store_descriptor, wait_for_logs,
+    runtime_in_state_root, seed_tls_blob_store, store_descriptor,
 };
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -39,10 +42,11 @@ mod spine_common;
 /// lane does not have; the connector takes the address as a bootstrap
 /// argument precisely so an external path can be exercised unprivileged.
 const CONNECTOR_ADDR: &str = "127.0.0.1:8443";
-/// Bound on the interpreted TLS handshake and the guest round trip.
+/// Liveness backstop on one external exchange: the TLS handshake and the
+/// guest round trip are event-driven, so this only distinguishes an exchange
+/// that never completes from one that merely arrives slowly on a loaded
+/// runner.
 const EXCHANGE_BOUND: Duration = Duration::from_secs(300);
-/// Bound on observing the guests' own startup logs.
-const OBSERVATION_BOUND: Duration = Duration::from_secs(240);
 /// The single-label Host that projects onto the root namespace, where the
 /// demo guest serves `sel:///`.
 const REQUEST_HOST: &str = "demo";
@@ -59,6 +63,8 @@ async fn connect_external(connector: &TlsConnector) -> tokio_rustls::client::Tls
         .expect("TLS handshake")
 }
 
+// scenario: guest-worker-pool/system-guests-execute-on-the-worker-pool/system-guest-spawns-on-the-worker-pool
+// scenario: guest-worker-pool/cross-guest-wakes-reach-worker-pooled-tasks/forwarded-request-completes-through-a-pooled-connector
 // scenario: verification-gate/external-protocol-paths-have-real-end-to-end-evidence/external-https-client-reaches-application-guest
 // scenario: http-connector/edge-termination-of-http-1-1-over-tls/browser-grade-request
 // scenario: http-connector/discovery-based-route-resolution/request-routed-to-registered-guest
@@ -68,6 +74,7 @@ async fn connect_external(connector: &TlsConnector) -> tokio_rustls::client::Tls
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the discovery, store, HTTP connector and HTTP demo guests built for wasm32-unknown-unknown"]
 async fn external_https_client_reaches_a_real_application_guest() {
+    spine_common::init_wake_timeline();
     let _port = SpinePortGuard::acquire();
 
     let state = StateRoot::new("https-spine");
@@ -93,6 +100,7 @@ async fn external_https_client_reaches_a_real_application_guest() {
                 .collect();
             panic!("bootstrap HTTPS spine: {error}; state: {activity:#?}")
         });
+    spine_common::assert_all_pooled(&runtime, &report);
 
     let find = |name: &str| {
         report
@@ -105,21 +113,23 @@ async fn external_https_client_reaches_a_real_application_guest() {
     let connector_pid = find("http-connector");
     let demo = find("http-demo");
 
-    let _ = wait_for_logs(
-        &runtime,
-        connector_pid,
-        &[
-            ("http-connector: TLS configured", 1),
-            ("http-connector: bound to", 1),
-        ],
-        OBSERVATION_BOUND,
-    );
-    let _ = wait_for_logs(
-        &runtime,
-        demo,
-        &[("http-demo: serving", 1), ("http-demo: serving stream", 1)],
-        OBSERVATION_BOUND,
-    );
+    // Bootstrap returns only after every declared startup milestone fired
+    // (discovery's listener, the connector's listener, the demo's served
+    // route), so the exchange starts against resident services and no
+    // readiness wait — or readiness bound — remains in this lane.
+    for (service, milestone) in [
+        ("discovery", "listener-bound"),
+        ("http-connector", "listener-bound"),
+        ("http-demo", "route-ready"),
+    ] {
+        assert!(
+            runtime
+                .readiness_milestones()
+                .iter()
+                .any(|reached| { reached.service == service && reached.milestone == milestone }),
+            "bootstrap must return only after {service}/{milestone} fired"
+        );
+    }
 
     // A plain TLS client: no Selium SDK, no connector internals.
     let mut roots = rustls::RootCertStore::empty();
@@ -161,22 +171,13 @@ async fn external_https_client_reaches_a_real_application_guest() {
         read_http_response(&mut stream).await
     };
 
-    let (status, body) = match tokio::time::timeout(EXCHANGE_BOUND, exchange).await {
-        Ok(response) => response,
-        Err(_elapsed) => {
-            let mut logs = Vec::new();
-            for process_id in [connector_pid, demo] {
-                if let Ok(messages) = runtime.kernel().processes().drain_log_channel(process_id) {
-                    logs.extend(messages.into_iter().filter_map(|frame| {
-                        selium_service::FlatMsg::decode(&frame)
-                            .ok()
-                            .map(|record: selium_service::log::LogRecord| record.message)
-                    }));
-                }
-            }
-            panic!("external HTTPS exchange timed out; guest logs: {logs:#?}");
-        }
-    };
+    let (status, body) = bounded_exchange(
+        "external HTTPS exchange",
+        &runtime,
+        [connector_pid, demo],
+        exchange,
+    )
+    .await;
     assert_eq!(
         status, 200,
         "the application guest's status reaches the wire"
@@ -194,16 +195,20 @@ async fn external_https_client_reaches_a_real_application_guest() {
     // A streaming route: the app guest sends a head then body chunks, and the
     // connector writes them to the wire with chunked transfer encoding. The
     // whole body arrives with no connector-side buffering requirement.
-    let streamed = tokio::time::timeout(EXCHANGE_BOUND, async {
-        let mut stream = connect_external(&connector).await;
-        stream
-            .write_all(b"GET /events HTTP/1.1\r\nhost: demo\r\nconnection: close\r\n\r\n")
-            .await
-            .expect("write streaming request");
-        read_chunked_response(&mut stream).await
-    })
-    .await
-    .expect("streaming exchange");
+    let streamed = bounded_exchange(
+        "streaming exchange",
+        &runtime,
+        [connector_pid, demo],
+        async {
+            let mut stream = connect_external(&connector).await;
+            stream
+                .write_all(b"GET /events HTTP/1.1\r\nhost: demo\r\nconnection: close\r\n\r\n")
+                .await
+                .expect("write streaming request");
+            read_chunked_response(&mut stream).await
+        },
+    )
+    .await;
     assert_eq!(
         String::from_utf8_lossy(&streamed),
         "streamed-in-chunks",
@@ -214,31 +219,35 @@ async fn external_https_client_reaches_a_real_application_guest() {
     // external connection. Half-close the write side, then verify that bounded
     // forwarding neither drops nor reorders a response while the socket and
     // guest channels apply backpressure.
-    let pipelined = tokio::time::timeout(EXCHANGE_BOUND, async {
-        const REQUESTS: usize = 12;
-        let mut stream = connect_external(&connector).await;
-        let request = b"GET /events HTTP/1.1\r\nhost: demo\r\n\r\n";
-        for _ in 0..REQUESTS {
+    let pipelined = bounded_exchange(
+        "backpressured pipeline exchange",
+        &runtime,
+        [connector_pid, demo],
+        async {
+            const REQUESTS: usize = 12;
+            let mut stream = connect_external(&connector).await;
+            let request = b"GET /events HTTP/1.1\r\nhost: demo\r\n\r\n";
+            for _ in 0..REQUESTS {
+                stream
+                    .write_all(request)
+                    .await
+                    .expect("write pipelined request");
+            }
             stream
-                .write_all(request)
+                .shutdown()
                 .await
-                .expect("write pipelined request");
-        }
-        stream
-            .shutdown()
-            .await
-            .expect("half-close pipelined requests");
-        let mut wire = Vec::new();
-        if let Err(error) = stream.read_to_end(&mut wire).await {
-            // The connector closes its TCP transport after draining replies
-            // without a TLS close_notify. All ordered response bytes have
-            // already been read; rustls reports that transport EOF explicitly.
-            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
-        }
-        (wire, REQUESTS)
-    })
-    .await
-    .expect("backpressured pipeline exchange");
+                .expect("half-close pipelined requests");
+            let mut wire = Vec::new();
+            if let Err(error) = stream.read_to_end(&mut wire).await {
+                // The connector closes its TCP transport after draining replies
+                // without a TLS close_notify. All ordered response bytes have
+                // already been read; rustls reports that transport EOF explicitly.
+                assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+            }
+            (wire, REQUESTS)
+        },
+    )
+    .await;
     let statuses = pipelined
         .0
         .windows(b"HTTP/1.1 200".len())
@@ -254,38 +263,46 @@ async fn external_https_client_reaches_a_real_application_guest() {
 
     // Actual malformed HTTP framing, not a codec-only fixture: a token that
     // merely contains `chunked` must not be interpreted as chunked.
-    let malformed = tokio::time::timeout(EXCHANGE_BOUND, async {
-        let mut stream = connect_external(&connector).await;
-        stream
+    let malformed = bounded_exchange(
+        "malformed-framing exchange",
+        &runtime,
+        [connector_pid, demo],
+        async {
+            let mut stream = connect_external(&connector).await;
+            stream
             .write_all(
                 b"POST / HTTP/1.1\r\nhost: demo\r\ntransfer-encoding: xchunked\r\n\r\n0\r\n\r\n",
             )
             .await
             .expect("write malformed transfer coding");
-        read_http_response(&mut stream).await
-    })
-    .await
-    .expect("malformed-framing response");
+            read_http_response(&mut stream).await
+        },
+    )
+    .await;
     assert_eq!(malformed.0, 400, "malformed transfer coding is rejected");
 
     // Malformed input at the edge: a request beyond the connector's read
     // buffer is rejected with a typed 413 without contacting the guest.
-    let oversized = tokio::time::timeout(EXCHANGE_BOUND, async {
-        let mut stream = connect_external(&connector).await;
-        let body = vec![b'x'; 20 * 1024];
-        let head = format!(
-            "POST / HTTP/1.1\r\nhost: demo\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-            body.len()
-        );
-        stream
-            .write_all(head.as_bytes())
-            .await
-            .expect("write oversized head");
-        drop(stream.write_all(&body).await);
-        read_http_response(&mut stream).await
-    })
-    .await
-    .expect("oversized exchange");
+    let oversized = bounded_exchange(
+        "oversized exchange",
+        &runtime,
+        [connector_pid, demo],
+        async {
+            let mut stream = connect_external(&connector).await;
+            let body = vec![b'x'; 20 * 1024];
+            let head = format!(
+                "POST / HTTP/1.1\r\nhost: demo\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream
+                .write_all(head.as_bytes())
+                .await
+                .expect("write oversized head");
+            drop(stream.write_all(&body).await);
+            read_http_response(&mut stream).await
+        },
+    )
+    .await;
     assert_eq!(
         oversized.0, 413,
         "an oversized request is rejected at the edge"
@@ -293,17 +310,87 @@ async fn external_https_client_reaches_a_real_application_guest() {
 
     // The same external path fails closed for a route no guest serves: the
     // connector answers with an error rather than hanging or proxying blindly.
-    let missing = tokio::time::timeout(EXCHANGE_BOUND, async {
-        let mut stream = connect_external(&connector).await;
-        stream
-            .write_all(b"GET /missing HTTP/1.1\r\nhost: absent\r\nconnection: close\r\n\r\n")
-            .await
-            .expect("write request");
-        read_http_response(&mut stream).await
-    })
-    .await
-    .expect("missing-route response");
+    let missing = bounded_exchange(
+        "missing-route exchange",
+        &runtime,
+        [connector_pid, demo],
+        async {
+            let mut stream = connect_external(&connector).await;
+            stream
+                .write_all(b"GET /missing HTTP/1.1\r\nhost: absent\r\nconnection: close\r\n\r\n")
+                .await
+                .expect("write request");
+            read_http_response(&mut stream).await
+        },
+    )
+    .await;
     assert_eq!(missing.0, 404, "an unregistered route returns exactly 404");
+}
+
+/// A process's pooled mailbox wake state: the wake-bitmap words (any set bit
+/// is a host wake staged but not yet drained) and the shared wake word.
+type MailboxWakeState = (Vec<u32>, u32);
+
+/// Runs one external exchange inside the reviewed liveness bound, panicking
+/// with the guests' log mirrors and the activity log when the bound expires —
+/// a backstop expiry names the exchange, the service, and the last record it
+/// produced, so triage does not begin by guessing which segment stalled.
+///
+/// The bound is a liveness backstop, not the primary wait: every exchange is
+/// event-driven end to end, and the panic dump is the missing-event evidence.
+#[expect(
+    clippy::panic,
+    reason = "a liveness backstop that fires is a test failure, with the evidence attached"
+)]
+async fn bounded_exchange<T>(
+    label: &str,
+    runtime: &Runtime,
+    guests: [u64; 2],
+    exchange: impl Future<Output = T>,
+) -> T {
+    match tokio::time::timeout(EXCHANGE_BOUND, exchange).await {
+        Ok(value) => value,
+        Err(_elapsed) => {
+            // The durable mirror, as every other log oracle in the suite: it
+            // still holds the records of a guest that has already exited,
+            // where a channel drain would return nothing.
+            let mut logs = Vec::new();
+            for process_id in guests {
+                logs.extend(common::observe_logs(runtime, process_id));
+            }
+            let activity: Vec<String> = runtime
+                .activity_log()
+                .into_iter()
+                .map(|event| {
+                    format!(
+                        "{:?} pid={:?}: {}",
+                        event.kind, event.process_id, event.message
+                    )
+                })
+                .collect();
+            // Wake-delivery triage evidence: the host-side wait registry
+            // (was the parked task's registration present?), the pooled
+            // mailbox state (was a wake staged but never drained?), and
+            // each guest's live hostcall-operation count (a pegged budget
+            // rejects `WaitRegister` — and the guest's own warning logs —
+            // silently).
+            let wait_registry = runtime.wait_registrations();
+            let operation_counts: Vec<(u64, usize)> = guests
+                .into_iter()
+                .map(|process_id| (process_id, runtime.hostcall_operation_count(process_id)))
+                .collect();
+            let mailbox_states: Vec<(u64, Option<MailboxWakeState>)> = guests
+                .into_iter()
+                .map(|process_id| (process_id, runtime.pending_wake_state(process_id)))
+                .collect();
+            panic!(
+                "{label} timed out; guest logs: {logs:#?}; wait registry: {wait_registry:?}; \
+                 live hostcall operations: {operation_counts:?}; \
+                 mailbox wake state (bitmap words, wake word): {mailbox_states:?}; \
+                 activity: {activity:#?}"
+            );
+        }
+    }
 }
 
 fn http_connector_descriptor(listen_addr: &str) -> SystemGuestDescriptor {
@@ -336,6 +423,10 @@ fn http_connector_descriptor(listen_addr: &str) -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "listener-bound",
+            ReadinessTrigger::ListenerBound,
+        )],
         // The host provisions the `sel-http` handler claim; serving guests
         // pin their listeners to it.
         handlers: vec!["sel-http".to_string()],
@@ -345,6 +436,7 @@ fn http_connector_descriptor(listen_addr: &str) -> SystemGuestDescriptor {
 /// The connector must not fall back to plaintext when its certificate
 /// material is absent: it fails its startup loudly instead of serving an
 /// unauthenticated listener.
+// scenario: guest-worker-pool/pooled-guest-startup-failures-are-seen/connector-without-tls-material-fails-bootstrap
 // scenario: http-connector/edge-termination-of-http-1-1-over-tls/missing-certificate-material
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the discovery, store and HTTP connector guests built for wasm32-unknown-unknown"]
@@ -411,6 +503,10 @@ fn http_demo_descriptor() -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "route-ready",
+            ReadinessTrigger::RouteReady,
+        )],
         handlers: Vec::new(),
     }
 }

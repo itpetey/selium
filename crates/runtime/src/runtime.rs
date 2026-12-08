@@ -54,7 +54,6 @@ pub(crate) struct WaitEntry {
     pub(crate) process_id: ProcessId,
     pub(crate) task_id: TaskId,
     pub(crate) region_id: u64,
-    pub(crate) generation: u64,
 }
 
 /// Shared runtime state. Public only because it is `Runtime`'s `Deref` target;
@@ -121,6 +120,18 @@ pub struct RuntimeState {
     /// Per-process fast-path capability, probed from the guest's module
     /// bytes at spawn (see `module_probe`). Removed at process cleanup.
     pub(crate) process_fastpath: Arc<Mutex<HashMap<ProcessId, bool>>>,
+    /// Processes whose module selected the pooled execution path (the probe
+    /// found the worker entry with the atomics shape), recorded at spawn —
+    /// **before** the entrypoint runs and before the guest enters
+    /// `loaded_guests` — and removed at process cleanup. Wake delivery
+    /// selects the carrier from this set (see
+    /// [`Runtime::guest_is_multithreaded`]), never from `loaded_guests`:
+    /// a pooled guest registers its mailbox and parks generation waits
+    /// while its entrypoint executes, and `loaded_guests` is also mutated
+    /// by every cooperative poll, so a `loaded_guests`-derived check misroutes
+    /// wakes born in those windows onto the cooperative ring — a carrier a
+    /// pooled guest never drains, which loses them permanently.
+    pub(crate) pooled_processes: Arc<Mutex<HashSet<ProcessId>>>,
     /// Guest→host transition kicks **delivered** per network region id.
     /// Suppressed regions (fast path active) are not counted. Observability
     /// for embedders and the fast-path end-to-end test, which asserts a
@@ -201,6 +212,9 @@ pub struct RuntimeState {
     pub(crate) handed_off_sessions: Arc<Mutex<HashMap<ProcessId, Vec<u64>>>>,
     /// Test-only fault injection (see [`RuntimeFaults`]); off unless armed.
     pub(crate) faults: Arc<RuntimeFaults>,
+    /// Typed readiness milestones observed for system-guest services, shared
+    /// between the recording hostcalls and awaiters (tests and embedders).
+    pub(crate) readiness: crate::readiness::ReadinessShared,
 }
 
 /// Runtime coordinating guest execution, hostcalls, and kernel resources.
@@ -257,6 +271,22 @@ pub(crate) struct RuntimeFaults {
     pub(crate) state_root_volume_failure: std::sync::atomic::AtomicBool,
     /// Fail state-root keyring preparation (after volume preparation).
     pub(crate) state_root_keyring_failure: std::sync::atomic::AtomicBool,
+    /// Simulate a lost outbound TCP drainer wake: the drainer thread stays
+    /// alive but delivers nothing, so a read over the connection must time out
+    /// with a diagnostic rather than hanging the lane.
+    pub(crate) outbound_tcp_drain_disabled: std::sync::atomic::AtomicBool,
+    /// Override the parked host-queue receive deadline in milliseconds (0 uses
+    /// the production 30 s). Tests accelerate the deadline so the driven
+    /// completion can be observed without waiting half a minute.
+    pub(crate) queue_recv_timeout_ms: std::sync::atomic::AtomicU64,
+    /// Simulate a timer-driver thread spawn failure so bootstrap can prove it
+    /// fails loudly instead of entering a no-timer mode.
+    pub(crate) timer_driver_spawn_failure: std::sync::atomic::AtomicBool,
+    /// Override the startup-observation backstop in milliseconds (0 uses the
+    /// production 120 s). Tests accelerate the backstop so a guest that
+    /// neither reaches its startup milestone nor exits can be shown to fail
+    /// bootstrap by name without waiting out the production bound.
+    pub(crate) startup_backstop_ms: std::sync::atomic::AtomicU64,
 }
 
 /// Per-process CPU budget window: the wall-clock minute the process's engine
@@ -316,6 +346,7 @@ impl Runtime {
             network_wait_keys: Arc::new(Mutex::new(Vec::new())),
             fast_path_attachments: Arc::new(Mutex::new(HashMap::new())),
             process_fastpath: Arc::new(Mutex::new(HashMap::new())),
+            pooled_processes: Arc::new(Mutex::new(HashSet::new())),
             kick_counts: Arc::new(Mutex::new(HashMap::new())),
             queue_waiters: Arc::new(Mutex::new(HashMap::new())),
             executing_guests: Arc::new(Mutex::new(HashSet::new())),
@@ -336,6 +367,7 @@ impl Runtime {
             guest_region_memories: Arc::new(Mutex::new(HashMap::new())),
             handed_off_sessions: Arc::new(Mutex::new(HashMap::new())),
             faults: Arc::new(RuntimeFaults::default()),
+            readiness: crate::readiness::new_state(),
         };
         let runtime = Self {
             ownership: Some(Arc::new(RuntimeOwnership)),
@@ -640,6 +672,57 @@ impl Runtime {
             .store(armed, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Test-only: simulate a lost outbound TCP drainer wake.
+    ///
+    /// The drainer thread stays alive but delivers nothing, so a peer reading
+    /// the connection must time out with a diagnostic instead of hanging. Off
+    /// by default; no product path sets it.
+    #[doc(hidden)]
+    pub fn inject_outbound_tcp_drain_failure(&self, armed: bool) {
+        self.faults
+            .outbound_tcp_drain_disabled
+            .store(armed, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: accelerate the parked host-queue receive deadline.
+    ///
+    /// `millis` of 0 restores the production 30 s deadline. Used to observe the
+    /// timer-driven timeout without waiting the full window.
+    #[doc(hidden)]
+    pub fn inject_queue_recv_timeout(&self, millis: u64) {
+        self.faults
+            .queue_recv_timeout_ms
+            .store(millis, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: make the timer-driver thread spawn fail.
+    ///
+    /// Bootstrap must refuse to complete rather than host guests whose timers
+    /// can never fire. Off by default; no product path sets it.
+    #[doc(hidden)]
+    pub fn inject_timer_driver_spawn_failure(&self, armed: bool) {
+        self.faults
+            .timer_driver_spawn_failure
+            .store(armed, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: accelerate the startup-observation backstop.
+    ///
+    /// `None` restores the production backstop (120 s). Used to prove a
+    /// guest that neither reaches its declared startup milestone nor exits
+    /// fails bootstrap with the typed timeout naming it.
+    #[doc(hidden)]
+    pub fn inject_startup_backstop(&self, backstop: Option<std::time::Duration>) {
+        let millis = backstop.map_or(0, |backstop| {
+            u64::try_from(backstop.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1)
+        });
+        self.faults
+            .startup_backstop_ms
+            .store(millis, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Returns the shared region id of the discovery pub/sub feed ring, if discovery was started.
     pub fn discovery_feed_region_id(&self) -> Option<u64> {
         self.discovery_publisher
@@ -758,17 +841,14 @@ impl Runtime {
     }
 
     /// Resolves the worker-pool size for a multithreaded guest: the explicit
-    /// per-guest override, or the available-core default.
+    /// per-guest override, or the default derived from the environment's
+    /// schedulable CPU allowance (a container quota caps it).
     pub fn worker_count_for(&self, guest_name: &str) -> usize {
         self.worker_counts
             .lock()
             .get(guest_name)
             .copied()
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(std::num::NonZeroUsize::get)
-                    .unwrap_or(1)
-            })
+            .unwrap_or_else(crate::multithreaded::default_worker_count)
     }
 
     /// Records a shared-region attachment taken into a guest's memory, so
@@ -1095,6 +1175,7 @@ mod tests {
                 grants: Vec::new(),
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             })
             .expect("spawn second-runtime guest");
@@ -1132,6 +1213,7 @@ mod tests {
                     grants: Vec::new(),
                     tenant: None,
                     discovery_service: false,
+                    readiness_milestones: Vec::new(),
                     handlers: Vec::new(),
                 })
                 .expect("spawn guest");
@@ -1192,6 +1274,9 @@ mod tests {
                 (func (export "boot") (result i32)
                   (i32.const {mailbox_base}) (i32.const {mailbox_len}) (call $mb)
                   (i32.const {wake_word}) (i32.const 0) (i32.store)
+                  ;; The pooled shape includes a genuine notify opcode; the
+                  ;; runtime's probe requires it before provisioning a pool.
+                  (drop (memory.atomic.notify (i32.const {wake_word}) (i32.const 1)))
                   i32.const 0)
                 (func (export "__selium_guest_worker") (param i32) (result i32)
                   (memory.atomic.wait32
@@ -1212,6 +1297,7 @@ mod tests {
             grants: Vec::new(),
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         }
     }
@@ -1281,8 +1367,16 @@ mod tests {
 
         let started = std::time::Instant::now();
         runtime.shutdown();
+        // The stop budget is selected at pool provisioning from a spawn-time
+        // scheduling-delay sample, so a loaded `cargo test` run can select the
+        // extended budget (STOP_BUDGET_UNDER_LOAD) even though the worker is
+        // deterministically wedged. Bound the observed shutdown by that
+        // worst-case budget plus a margin for teardown bookkeeping, not by a
+        // nominal-load literal.
+        let shutdown_bound =
+            crate::multithreaded::STOP_BUDGET_UNDER_LOAD + std::time::Duration::from_secs(5);
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
+            started.elapsed() < shutdown_bound,
             "shutdown must detach a wedged pool instead of bare-joining it"
         );
         assert_eq!(runtime.loaded_guest_count(), 0);

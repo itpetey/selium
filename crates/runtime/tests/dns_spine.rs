@@ -18,9 +18,11 @@
 
 use std::time::{Duration, Instant};
 
-use selium_abi::{ActivityKind, Capability, CapabilityGrant, ResourceClass, ResourceSelector};
-use selium_runtime::{Runtime, RuntimeConfig, SystemGuestArg, SystemGuestDescriptor};
-use selium_service::FlatMsg;
+use selium_abi::{Capability, CapabilityGrant, ResourceClass, ResourceSelector};
+use selium_runtime::{
+    ReadinessMilestoneDeclaration, ReadinessTrigger, Runtime, RuntimeConfig, SystemGuestArg,
+    SystemGuestDescriptor,
+};
 
 mod common;
 
@@ -54,6 +56,13 @@ fn connector_descriptor(module_bytes: Vec<u8>, resolver: String) -> SystemGuestD
         ],
         tenant: None,
         discovery_service: false,
+        // The connector's UDP bind is its host-visible startup step: a
+        // connector that exits before it (a bad resolver argument) fails
+        // bootstrap by name instead of being reported resident.
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "listener-bound",
+            ReadinessTrigger::ListenerBound,
+        )],
         handlers: Vec::new(),
     }
 }
@@ -87,6 +96,7 @@ fn demo_descriptor(module_bytes: Vec<u8>, connect: String) -> SystemGuestDescrip
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -128,6 +138,10 @@ fn discovery_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: true,
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "listener-bound",
+            ReadinessTrigger::ListenerBound,
+        )],
         handlers: Vec::new(),
     }
 }
@@ -136,18 +150,14 @@ fn discovery_wasm() -> Vec<u8> {
     read_wasm("selium-discovery", "selium_discovery.wasm")
 }
 
-fn drain_logs(runtime: &Runtime, process_id: u64) -> Vec<String> {
-    let Ok(frames) = runtime.kernel().processes().drain_log_channel(process_id) else {
-        return Vec::new();
-    };
-    frames
-        .iter()
-        .map(|frame| {
-            selium_service::log::LogRecord::decode(frame)
-                .expect("decode log record")
-                .message
-        })
-        .collect()
+/// Returns every record the process's durable log mirror holds, refreshing
+/// the mirror from the channel first.
+///
+/// The mirror is the oracle, as in every other spine: a record another
+/// observer (or the exit-path drain) already consumed stays visible, and a
+/// reaped process needs no separate activity-record compensation.
+fn observe_logs(runtime: &Runtime, process_id: u64) -> Vec<String> {
+    common::observe_logs(runtime, process_id)
 }
 
 // The connector's resolve timeout uses the guest `Timer` (a `Sleep` hostcall),
@@ -185,6 +195,24 @@ async fn guest_resolves_via_connector_then_connects_by_literal() {
             .unwrap_or_else(|| panic!("bootstrap report contains guest {name}"))
             .process_id
     };
+    // The platform guests execute on worker pools; the demo is a fixture.
+    for name in ["discovery", "dns-connector"] {
+        assert!(
+            runtime.multithreaded_worker_count(find(name)).is_some(),
+            "system guest `{name}` must execute on the worker pool, not the cooperative reactor"
+        );
+    }
+    // Bootstrap returns only after both system guests' startup milestones
+    // fired, so the lane starts against resident services.
+    for service in ["discovery", "dns-connector"] {
+        assert!(
+            runtime
+                .readiness_milestones()
+                .iter()
+                .any(|reached| reached.service == service && reached.milestone == "listener-bound"),
+            "bootstrap must return only after {service}/listener-bound fired"
+        );
+    }
 
     // The connector self-registered `dns/resolve` before it was admitted ready.
     let demo = find("dns-demo");
@@ -192,6 +220,16 @@ async fn guest_resolves_via_connector_then_connects_by_literal() {
 
     // The demo resolves the name through the connector and then connects to
     // the literal; both surface as guest log markers.
+    // Opt-in host-side wake timeline (`RUST_LOG=selium_runtime=debug`);
+    // nothing is installed without it.
+    if std::env::var_os("RUST_LOG").is_some_and(|value| !value.is_empty()) {
+        drop(
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .try_init(),
+        );
+    }
+    let discovery = find("discovery");
     wait_for_logs(
         &runtime,
         demo,
@@ -200,15 +238,16 @@ async fn guest_resolves_via_connector_then_connects_by_literal() {
             "connected to 127.0.0.1",
         ],
         Duration::from_secs(10),
+        &[connector, discovery],
     );
 
-    let logs = drain_logs(&runtime, demo);
+    let logs = observe_logs(&runtime, demo);
     assert!(
         !logs.iter().any(|message| message.contains("failed")),
         "demo guest logged an error: {logs:?}"
     );
 
-    let connector_logs = drain_logs(&runtime, connector);
+    let connector_logs = observe_logs(&runtime, connector);
     assert!(
         !connector_logs
             .iter()
@@ -228,22 +267,20 @@ fn read_wasm(crate_name: &str, file_name: &str) -> Vec<u8> {
     common::read_guest_wasm(crate_name, file_name)
 }
 
-/// Log summaries the reap path moved into the activity log for `process_id`.
-fn reaped_log_lines(runtime: &Runtime, process_id: u64) -> Vec<String> {
-    runtime
-        .activity_log()
-        .iter()
-        .filter(|event| {
-            event.process_id == Some(process_id) && event.kind == ActivityKind::ProcessExited
-        })
-        .map(|event| event.message.clone())
-        .collect()
-}
-
 /// A loopback UDP server that answers every A query for `example.test` with
 /// `127.0.0.1`, echoing the client's transaction id.
+#[expect(
+    clippy::panic,
+    reason = "test fixture: a failing receive on the fake resolver is a test failure"
+)]
 fn spawn_fake_dns_resolver() -> std::net::SocketAddr {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind fake resolver");
+    // A bounded wait that only re-arms: the resolver must still be listening
+    // when the demo's first query arrives, however long bootstrap takes. A
+    // pooled spine's bootstrap includes the AOT compilation of its guests —
+    // a minute or more on a loaded or debug-profile host — and a resolver
+    // that gave up after one wall-clock window had already exited by then,
+    // so the query hit a closed port and the demo timed out.
     socket
         .set_read_timeout(Some(Duration::from_secs(20)))
         .expect("resolver timeout");
@@ -251,7 +288,19 @@ fn spawn_fake_dns_resolver() -> std::net::SocketAddr {
 
     std::thread::spawn(move || {
         let mut buf = [0u8; 512];
-        while let Ok((len, src)) = socket.recv_from(&mut buf) {
+        loop {
+            let (len, src) = match socket.recv_from(&mut buf) {
+                Ok(received) => received,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => panic!("fake resolver receive failed: {error}"),
+            };
             let Some(query) = buf.get(..len) else {
                 continue;
             };
@@ -302,40 +351,78 @@ fn spawn_fake_tcp_server() -> std::net::SocketAddr {
     addr
 }
 
-/// Polls the guest log channel until every needle appears in the drained
-/// messages.
+/// A process's pooled mailbox wake state: the wake-bitmap words (any set bit
+/// is a host wake staged but not yet drained) and the shared wake word.
+type MailboxWakeState = (Vec<u32>, u32);
+
+/// Waits until every needle appears in the process's mirrored log, returning
+/// how long that took.
 ///
-/// The demo guest is one-shot: it can complete before the wait observes its
-/// last lines, which the reap path moves into the `ProcessExited` activity
-/// record. Read that record too, so a fast completion is not mistaken for a
-/// stuck guest (the failure this test reported under pack load).
-#[expect(clippy::panic, reason = "test helper")]
+/// The demo guest is one-shot and can complete before this wait observes its
+/// last lines. The kernel's durable mirror retains them through the
+/// exit-path drain and the reap, so a fast completion cannot be mistaken for
+/// a stuck guest (the failure this lane once reported under pack load) and no
+/// activity-record compensation is needed.
+#[expect(
+    clippy::panic,
+    reason = "test helper; a timed-out wait is a test failure"
+)]
 fn wait_for_logs(
     runtime: &Runtime,
     process_id: u64,
     needles: &[&str],
     timeout: Duration,
+    peers: &[u64],
 ) -> Duration {
-    let mut seen: Vec<String> = Vec::new();
     let start = Instant::now();
-    while start.elapsed() < timeout {
-        seen.extend(drain_logs(runtime, process_id));
-        if !runtime.is_guest_resident(process_id) {
-            for message in reaped_log_lines(runtime, process_id) {
-                if !seen.contains(&message) {
-                    seen.push(message);
-                }
-            }
-        }
+    let mut seen = observe_logs(runtime, process_id);
+    loop {
         if needles
             .iter()
             .all(|needle| seen.iter().any(|message| message.contains(needle)))
         {
             return start.elapsed();
         }
+        if start.elapsed() >= timeout {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(5));
+        seen = observe_logs(runtime, process_id);
     }
-    panic!("timed out waiting for {needles:?} in guest log; got {seen:?}");
+    // Evidence for the missing marker: the peers' log mirrors, the host's
+    // wait registry (which tasks are parked on which regions), each guest's
+    // live hostcall count, and every guest's pooled mailbox state — the
+    // same triage view the HTTPS spine dumps on a backstop expiry.
+    let peer_logs: Vec<(u64, Vec<String>)> = peers
+        .iter()
+        .map(|peer| (*peer, observe_logs(runtime, *peer)))
+        .collect();
+    let wait_registry = runtime.wait_registrations();
+    let operations: Vec<(u64, usize)> = peers
+        .iter()
+        .chain(std::iter::once(&process_id))
+        .map(|guest| (*guest, runtime.hostcall_operation_count(*guest)))
+        .collect();
+    let mailboxes: Vec<(u64, Option<MailboxWakeState>)> = peers
+        .iter()
+        .chain(std::iter::once(&process_id))
+        .map(|guest| (*guest, runtime.pending_wake_state(*guest)))
+        .collect();
+    let activity: Vec<String> = runtime
+        .activity_log()
+        .into_iter()
+        .map(|event| {
+            format!(
+                "{:?} pid={:?}: {}",
+                event.kind, event.process_id, event.message
+            )
+        })
+        .collect();
+    panic!(
+        "timed out waiting for {needles:?} in guest log; got {seen:?}; peer logs: \
+         {peer_logs:?}; wait registry: {wait_registry:?}; live hostcall operations: \
+         {operations:?}; mailbox wake state: {mailboxes:?}; activity: {activity:#?}"
+    );
 }
 
 // --- Spec traceability (scripts/check-traceability.sh) -------------------

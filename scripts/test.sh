@@ -18,7 +18,8 @@
 # Environment overrides:
 #   RUST_IMAGE       Docker image tag (default: rust:1.99.1, CI's pinned stable)
 #   TOOLCHAIN        Override the stable toolchain (default: rust-toolchain.toml)
-#   SELIUM_NIGHTLY_TOOLCHAIN  Dated nightly for ignored atomics fixtures
+#   SELIUM_NIGHTLY_TOOLCHAIN  Nightly for the atomics guests (latest by
+#                              default, refreshed on every run)
 #   DOCKER_PLATFORM  Emulate a platform (e.g. linux/amd64 to bit-match CI's x86_64
 #                    runners; slow under qemu — arm64 Linux is usually enough,
 #                    but wait-word/futex behaviour can differ per architecture)
@@ -63,7 +64,9 @@ fi
 # Assemble the run.
 # ---------------------------------------------------------------------------
 RUST_IMAGE="${RUST_IMAGE:-rust:1.99.1}"
-NIGHTLY_TOOLCHAIN="${SELIUM_NIGHTLY_TOOLCHAIN:-nightly-2026-10-25}"
+# The atomics guests build on the latest nightly, not a dated one: the build
+# is a regression test against future compiler changes (see scripts/gate.sh).
+NIGHTLY_TOOLCHAIN="${SELIUM_NIGHTLY_TOOLCHAIN:-nightly}"
 
 PLATFORM_ARGS=()
 if [ -n "${DOCKER_PLATFORM:-}" ]; then
@@ -89,13 +92,14 @@ fi
 # control_plane, dns/quic spines, ...) build their guests for
 # wasm32-unknown-unknown on the fly; the QUIC guests pull `ring`, whose C
 # build needs clang; and fastpath_wake needs the atomics net-demo guest,
-# which is a nightly + build-std build (see scripts/build-all.sh). CI's
+# while the worker-pool spines need the eleven system guests on the same
+# nightly + build-std atomics path (see scripts/build-all.sh). CI's
 # `test` job provisions none of these (the dedicated wasm jobs do), so
 # install/build them here only when ignored tests are requested.
 IGNORED_SETUP=":"
 for _arg in "$@"; do
   if [[ "$_arg" == "--ignored" || "$_arg" == "--include-ignored" ]]; then
-    IGNORED_SETUP="rustup target add wasm32-unknown-unknown >/dev/null; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq clang >/dev/null 2>&1; rustup toolchain install '$NIGHTLY_TOOLCHAIN' --component rust-src --target wasm32-unknown-unknown >/dev/null; scripts/build-all.sh --atomics-only"
+    IGNORED_SETUP="rustup target add wasm32-unknown-unknown >/dev/null; apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq clang >/dev/null 2>&1; rustup toolchain install '$NIGHTLY_TOOLCHAIN' --component rust-src --target wasm32-unknown-unknown >/dev/null; rustup update '$NIGHTLY_TOOLCHAIN' >/dev/null; scripts/build-all.sh --atomics-only"
     break
   fi
 done

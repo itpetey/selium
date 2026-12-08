@@ -376,9 +376,40 @@ impl AsyncRead for BlockingReader {
             capacity,
         ) {
             Ok(frame) => frame,
+            // A torn header at the read cursor is a frame mid-publication:
+            // the writer reserves `next_tail` before its placeholder header
+            // is fully visible, so a re-poll racing that window reads bytes
+            // that fail verification. The protocol's own rule is that a torn
+            // read at an uncommitted tail is retried, not absorbed as an
+            // error (see `drain_frames`): park like the not-ready case, and
+            // the writer's publish advances the generation and re-wakes us.
+            // Surfacing the error here would kill a healthy stream on a
+            // benign scheduling race.
+            //
+            // A torn header that no live writer can finish is not a frame in
+            // flight, though: its writer departed between reserving the span
+            // and publishing it, so no advance will ever re-wake this read.
+            // Fail as this path did before the park was introduced (and as
+            // the host's outbound drains end the connection on the same
+            // condition) instead of parking for ever.
+            Err(e @ Error::TornFrame { .. }) => {
+                if self.region.load_writer_count() == Ok(0) {
+                    return Poll::Ready(Err(std::io::Error::other(e)));
+                }
+                park_uncommitted(&self.region, cx);
+                return Poll::Pending;
+            }
             Err(e) => return Poll::Ready(Err(std::io::Error::other(e))),
         };
         let Some((header, payload)) = frame else {
+            // A committed placeholder waits for its writer's publish; with no
+            // writer left it can never be published, so this is the same
+            // departed-writer case as the torn-header arm above.
+            if self.region.load_writer_count() == Ok(0) {
+                return Poll::Ready(Err(std::io::Error::other(Error::TornFrame {
+                    position: self.pos,
+                })));
+            }
             park_uncommitted(&self.region, cx);
             return Poll::Pending;
         };
@@ -536,9 +567,33 @@ impl AsyncRead for Reader {
             capacity,
         ) {
             Ok(frame) => frame,
+            // A torn header at the read cursor is a frame mid-publication:
+            // the writer reserves `next_tail` before its placeholder header
+            // is fully visible, so a re-poll racing that window reads bytes
+            // that fail verification. Park like the not-ready case (the
+            // overwrite check above already absorbed genuine overrun); the
+            // writer's publish advances the generation and re-wakes us. A
+            // torn header with no live writer left can never be finished:
+            // fail rather than park for an advance that will never come (see
+            // `BlockingReader::poll_read`).
+            Err(e @ Error::TornFrame { .. }) => {
+                if self.region.load_writer_count() == Ok(0) {
+                    return Poll::Ready(Err(std::io::Error::other(e)));
+                }
+                park_uncommitted(&self.region, cx);
+                return Poll::Pending;
+            }
             Err(e) => return Poll::Ready(Err(std::io::Error::other(e))),
         };
         let Some((header, payload)) = frame else {
+            // A committed placeholder waits for its writer's publish; with no
+            // writer left it can never be published, so this is the same
+            // departed-writer case as the torn-header arm above.
+            if self.region.load_writer_count() == Ok(0) {
+                return Poll::Ready(Err(std::io::Error::other(Error::TornFrame {
+                    position: self.pos,
+                })));
+            }
             park_uncommitted(&self.region, cx);
             return Poll::Pending;
         };

@@ -215,6 +215,8 @@ impl Runtime {
         // Every attachment was force-detached above, so every
         // fast-path eligibility vote for this region is stale.
         self.clear_fast_path_attachments(region_id);
+        // And no task can wait on a region that no longer exists.
+        self.drop_waits_for_region(region_id);
         self.release_shared_resource(process_id, &ResourceClass::SharedRegion, region_id);
         // The resource is gone: its attachable-by-resolution
         // declaration no longer confers anything.

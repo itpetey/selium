@@ -115,6 +115,7 @@ fn descriptor(
         grants,
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }

@@ -18,7 +18,7 @@ crate-type = ["cdylib", "rlib"]
 anyhow = { workspace = true, features = ["std"] }
 selium-abi.workspace = true
 selium-service.workspace = true
-selium-guest.workspace = true
+selium-guest = { workspace = true, features = ["multithreaded"] }
 selium-shm.workspace = true
 selium-wire.workspace = true
 tokio = { workspace = true, features = ["sync"] }

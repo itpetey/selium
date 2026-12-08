@@ -129,6 +129,7 @@ fn discovery_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: true,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -189,6 +190,7 @@ fn spawn_probe(runtime: &Runtime, mode: u64) -> u64 {
         ],
         tenant: Some("probe".to_string()),
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     };
     runtime

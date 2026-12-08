@@ -17,11 +17,14 @@
 //! - Timeout, NXDOMAIN, truncation, SERVFAIL, REFUSED, and forwarding
 //!   failures each surface as a distinct typed [`DnsOutcome`].
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context as _, bail};
 use correlate::{InFlight, response_from_parsed};
-use parking_lot::Mutex;
 use selium_guest::{
     Context, Datagram, Instant, ResourceClass, ResourceListener, ResourceTarget, Serve, Timer,
     UdpSocket, debug, entrypoint, info, spawn, warn,
@@ -264,7 +267,9 @@ async fn recv_loop(socket: Arc<Mutex<UdpSocket>>, inflight: Arc<InFlight>, resol
 /// Receives one datagram through the shared socket.
 async fn udp_recv(socket: Arc<Mutex<UdpSocket>>) -> selium_guest::Result<Datagram> {
     std::future::poll_fn(move |cx| {
-        let mut guard = socket.lock();
+        let mut guard = socket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let socket = std::pin::Pin::new(&mut *guard);
         socket.poll_recv(cx)
     })
@@ -278,7 +283,9 @@ async fn udp_send(
     payload: Vec<u8>,
 ) -> selium_guest::Result<usize> {
     std::future::poll_fn(move |cx| {
-        let mut guard = socket.lock();
+        let mut guard = socket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let socket = std::pin::Pin::new(&mut *guard);
         socket.poll_send(
             cx,

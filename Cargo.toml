@@ -37,6 +37,7 @@ members = [
   "integration/spine-demo",
   "integration/timer-probe",
   "integration/wake-probe",
+  "integration/wake-probe-mt",
 ]
 exclude = ["fuzz", "vendor"]
 # Frozen during the spine rebuild (kept in-tree for later increments):
@@ -147,8 +148,8 @@ ring = { git = "https://github.com/briansmith/ring", rev = "840167e18e4fa837eb48
 # For engine work, keep the wasmtiny checkout side-by-side and switch these
 # two entries to the path patches below; a plain checkout must build without
 # a sibling checkout.
-wasmtiny = { git = "https://github.com/seliumlabs/wasmtiny", rev = "e7456fea1be7ebc5e2e02e0de9a2342a8a2077b5" }
-wasmtiny-aotc = { git = "https://github.com/seliumlabs/wasmtiny", rev = "e7456fea1be7ebc5e2e02e0de9a2342a8a2077b5" }
+wasmtiny = { git = "https://github.com/seliumlabs/wasmtiny", rev = "e75161509b297bb0de00457afc673f851795bd5d" }
+wasmtiny-aotc = { git = "https://github.com/seliumlabs/wasmtiny", rev = "e75161509b297bb0de00457afc673f851795bd5d" }
 # wasmtiny = { path = "../wasmtiny/crates/core" }
 # wasmtiny-aotc = { path = "../wasmtiny/crates/aotc" }
 web-time = { path = "vendor/web-time" }

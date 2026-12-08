@@ -17,12 +17,11 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 anyhow = { workspace = true, features = ["std"] }
 getrandom.workspace = true
-parking_lot.workspace = true
 quinn = { workspace = true, features = ["rustls-ring"] }
 rustls-pki-types = { workspace = true, features = ["alloc", "web"] }
 selium-abi.workspace = true
 selium-connector-resolve.workspace = true
-selium-guest.workspace = true
+selium-guest = { workspace = true, features = ["multithreaded"] }
 selium-memory.workspace = true
 selium-service.workspace = true
 selium-shm.workspace = true

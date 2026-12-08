@@ -75,6 +75,7 @@ async fn no_mtls_connector_serves_but_bridge_refuses_unauthenticated_handoffs() 
                 .collect();
             panic!("bootstrap no-mTLS spine: {error}; state: {activity:#?}")
         });
+    spine_common::assert_all_pooled(&runtime, &report);
 
     let find = |name: &str| {
         report

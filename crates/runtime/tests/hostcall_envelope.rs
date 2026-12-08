@@ -54,6 +54,7 @@ fn descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         grants: Vec::new(),
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -74,6 +75,7 @@ fn hostile_envelope_lengths_are_rejected_without_bringing_down_the_host() {
             grants: Vec::new(),
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("the host must survive hostile envelope declarations");
@@ -98,6 +100,7 @@ fn hostile_envelope_lengths_are_rejected_without_bringing_down_the_host() {
                 grants: Vec::new(),
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             ..RuntimeConfig::default()
@@ -190,6 +193,7 @@ fn legacy_guest_without_a_preamble_is_rejected() {
             grants: Vec::new(),
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect_err("a legacy module must fail bootstrap before its first request");

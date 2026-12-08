@@ -322,6 +322,82 @@ fn write_frame(channel: &Channel, payload: &[u8]) {
         .expect("write frame");
 }
 
+/// Reserves a frame span at the tail and never publishes it: the first half
+/// of a write, exactly as a writer that died mid-publication leaves it.
+fn reserve_unpublished(channel: &Channel, payload_len: usize) -> u64 {
+    let required = FrameHeader::ENCODED_SIZE as u64 + payload_len as u64;
+    channel
+        .ring()
+        .reserve(required)
+        .expect("reserve an unpublished frame")
+}
+
+/// A frame its writer reserved but never published is a frame in flight only
+/// while that writer is alive. Once the writer is gone nothing can finish the
+/// header, so no generation advance will ever re-wake the read: it must fail,
+/// as it did before a torn header was parked on, instead of parking for ever.
+#[test]
+fn a_torn_frame_left_by_a_departed_writer_fails_instead_of_parking() {
+    install_heap_provider();
+    install_generation_callbacks();
+    let channel = park_channel(256);
+    let mut reader = channel
+        .blocking_reader_awaiting_peer()
+        .expect("awaiting reader");
+    let writer = channel.blocking_writer().expect("peer attaches");
+    reserve_unpublished(&channel, 4);
+    drop(writer);
+
+    let (result, filled) = poll_read_once(&mut reader, &noop_waker());
+    assert!(
+        matches!(result, Poll::Ready(Err(ref error)) if error.to_string().contains("torn frame")),
+        "a header no live writer can finish must fail the read, got {result:?}"
+    );
+    assert!(filled.is_empty());
+}
+
+/// While its writer is still attached, the same reserved-but-unpublished frame
+/// is mid-publication: the read parks, and the writer's publish wakes it and
+/// delivers the frame.
+#[test]
+fn a_torn_frame_with_a_live_writer_parks_until_the_publish() {
+    install_heap_provider();
+    install_generation_callbacks();
+    let channel = park_channel(256);
+    let mut reader = channel
+        .blocking_reader_awaiting_peer()
+        .expect("awaiting reader");
+    let _writer = channel.blocking_writer().expect("peer attaches");
+    let position = reserve_unpublished(&channel, 4);
+
+    let (counter, waker) = counting_waker();
+    let (result, _) = poll_read_once(&mut reader, &waker);
+    assert!(
+        matches!(result, Poll::Pending),
+        "a frame in flight parks the reader: {result:?}"
+    );
+    assert_eq!(counter.0.load(Ordering::SeqCst), 0, "parked, not spinning");
+
+    // The publish, exactly as the writer performs it: the frame goes into the
+    // span it reserved, and the ring's own write path runs the writer-side
+    // wake callback that reaches the parked reader.
+    channel
+        .ring()
+        .write_frame(position, b"late", 0, 0)
+        .expect("the writer's stores land");
+    assert!(
+        counter.0.load(Ordering::SeqCst) > 0,
+        "the publish must wake the reader parked on the unfinished frame"
+    );
+
+    let (result, filled) = poll_read_once(&mut reader, &waker);
+    assert!(
+        matches!(result, Poll::Ready(Ok(()))),
+        "the published frame is readable: {result:?}"
+    );
+    assert!(filled.ends_with(b"late"), "payload: {filled:?}");
+}
+
 // --- Spec traceability (scripts/check-traceability.sh) -------------------
 // These tests are the evidence for the `peer-lifecycle` and
 // `channel-wake-wait` writer-attachment scenarios. The ids resolve against

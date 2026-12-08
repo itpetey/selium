@@ -21,11 +21,10 @@ use std::{
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
-use parking_lot::Mutex;
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     udp::{EcnCodepoint, RecvMeta, Transmit},
@@ -64,7 +63,10 @@ impl AsyncUdpSocket for QuicUdpSocket {
             payload: transmit.contents.to_vec(),
         };
 
-        let mut guard = self.inner.lock();
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // `try_send` is synchronous and must not await: poll once against a
         // no-op waker. A Pending result means the ring is pinned full, which
         // we surface as WouldBlock so quinn parks on the channel generation
@@ -85,7 +87,10 @@ impl AsyncUdpSocket for QuicUdpSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let mut guard = self.inner.lock();
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let socket = Pin::new(&mut *guard);
         match socket.poll_recv(cx) {
             Poll::Ready(Ok(datagram)) => {
@@ -139,7 +144,11 @@ impl fmt::Debug for QuicUdpSocket {
 
 impl UdpPoller for QuicUdpPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut guard = self.socket.inner.lock();
+        let mut guard = self
+            .socket
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let socket = Pin::new(&mut *guard);
         match socket.poll_send_ready(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),

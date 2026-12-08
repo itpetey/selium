@@ -11,14 +11,14 @@
 //!
 //! - **4.1** — a multithreaded guest is provisioned with the configured
 //!   worker-pool size at spawn, and teardown joins the pool.
-//! - **4.2** — wake delivery routes through notify on the parking word
-//!   (never driving the reactor): a parked worker resumes in place when the
-//!   host wakes a task, with no embedder pumping.
+//! - **4.2** — wake delivery routes through the wake bitmap and a wake-word
+//!   notify (never driving the reactor): a parked worker resumes in place
+//!   when the host wakes a task, with no embedder pumping.
 //! - **4.3** — the per-guest execution guard is bypassed for multithreaded
 //!   guests: `poll_guest` is a no-op.
 //! - **5.1** — a trapping worker tears the guest down without a hang.
-//! - **6.2** — two CPU-bound worker tasks complete in less wall-clock time
-//!   on two workers than on one (serial execution).
+//! - **6.2** — two workers reach one shared rendezvous concurrently: the
+//!   parallelism proof is an ordering, not a wall-clock ratio.
 
 use std::{
     path::PathBuf,
@@ -35,8 +35,8 @@ const EXIT_BOUND: Duration = Duration::from_secs(30);
 /// free to choose any address; only the mailbox *layout* is fixed by the ABI.
 const MAILBOX_BASE: u32 = 0x1000;
 /// Reviewed bound on the `mt-demo` SDK guest completing two CPU-bound tasks
-/// (interpreted, atomics, two workers) plus its serial baseline.
-/// CPU-bound demo tasks run interpreted; a loaded runner legitimately takes
+/// (compiled, atomics, two workers) plus its serial baseline.
+/// CPU-bound demo tasks run as compiled wasm; a loaded runner legitimately takes
 /// minutes. The failure this distinguishes is a deadlocked worker, not a slow
 /// arithmetic loop.
 const MT_DEMO_BOUND: Duration = Duration::from_secs(900);
@@ -50,12 +50,14 @@ const RENDEZVOUS_BOUND: Duration = Duration::from_secs(60);
 const TEARDOWN_BOUND: Duration = Duration::from_secs(30);
 /// Worker-entry body that traps immediately (`unreachable`).
 const TRAPPING_WORKER: &str = r#"(module
-    (memory 1)
-    (func (export "boot") (result i32) i32.const 0)
+    (memory 1 64 shared)
+    (func (export "boot") (result i32)
+      (drop (memory.atomic.notify (i32.const 0) (i32.const 1)))
+      i32.const 0)
     (func (export "__selium_guest_worker") (param i32) (result i32)
       unreachable))"#;
 /// Reviewed bound on the worker pool settling: every worker commits its page
-/// and its fuel before the observation is read. The work is interpreted CPU on
+/// and its fuel before the observation is read. The work is compiled CPU on
 /// a shared host, so a loaded CI runner can take minutes; the bound is a
 /// failure threshold, not a performance assertion.
 const WORKER_SETTLE_BOUND: Duration = Duration::from_secs(120);
@@ -132,7 +134,9 @@ fn cpu_bound_module(iterations: u32) -> String {
     format!(
         r#"(module
     (memory 1 64 shared)
-    (func (export "boot") (result i32) i32.const 0)
+    (func (export "boot") (result i32)
+      (drop (memory.atomic.notify (i32.const 0) (i32.const 1)))
+      i32.const 0)
     (func (export "__selium_guest_worker") (param $id i32) (result i32)
       (local $i i32)
       (local $addr i32)
@@ -246,8 +250,10 @@ fn multithreaded_guest_is_halted_when_it_exhausts_its_cpu_budget() {
     let module = wat::parse_str(
         r#"(module
     (import "selium" "process_id" (func $pid (result i64)))
-    (memory 1)
-    (func (export "boot") (result i32) i32.const 0)
+    (memory 1 64 shared)
+    (func (export "boot") (result i32)
+      (drop (memory.atomic.notify (i32.const 0) (i32.const 1)))
+      i32.const 0)
     (func (export "__selium_guest_worker") (param $id i32) (result i32)
       (local $i i32)
       (loop $outer
@@ -275,6 +281,7 @@ fn multithreaded_guest_is_halted_when_it_exhausts_its_cpu_budget() {
             grants: Vec::new(),
             tenant: Some("acme".to_string()),
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn budgeted multithreaded guest");
@@ -317,6 +324,9 @@ fn parking_worker_module() -> String {
       ;; Zero the shared wake word (the host's mailbox_register only sets the
       ;; ring capacity), so the worker's wait32 actually parks.
       (i32.const {wake_word}) (i32.const 0) (i32.store)
+      ;; A pooled module carries a genuine notify opcode (the runtime's probe
+      ;; requires the atomics shape before provisioning a pool).
+      (drop (memory.atomic.notify (i32.const {wake_word}) (i32.const 1)))
       i32.const 0)
     (func (export "__selium_guest_worker") (param i32) (result i32)
       (memory.atomic.wait32
@@ -337,6 +347,7 @@ fn pool_descriptor(name: &str, module_id: &str, module_text: &str) -> SystemGues
         grants: Vec::new(),
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -347,7 +358,9 @@ fn pool_descriptor(name: &str, module_id: &str, module_text: &str) -> SystemGues
 fn rendezvous_worker_module() -> String {
     r#"(module
     (memory 1 64 shared)
-    (func (export "boot") (result i32) i32.const 0)
+    (func (export "boot") (result i32)
+      (drop (memory.atomic.notify (i32.const 0) (i32.const 1)))
+      i32.const 0)
     (func (export "__selium_guest_worker") (param $id i32) (result i32)
       (local $current i32)
       ;; Arrive: the atomic add returns the previous count.
@@ -393,7 +406,7 @@ fn sdk_mt_demo_guest_runs_two_cpu_bound_tasks_in_parallel() {
     let runtime = Runtime::default();
     runtime.set_worker_count("parallel", 2);
     let parallel = spawn_mt_demo(&runtime, module_bytes.clone(), "parallel");
-    // Generous budget: the work is CPU-bound WASM interpreted on a shared
+    // Generous budget: the work is CPU-bound compiled WASM on a shared
     // host, so a loaded machine can take well over a minute per phase.
     wait_for_process_exit(&runtime, parallel, MT_DEMO_BOUND);
     wait_for_guest_count(&runtime, 0, TEARDOWN_BOUND);
@@ -438,6 +451,7 @@ fn spawn_mt_demo(runtime: &Runtime, module_bytes: Vec<u8>, name: &str) -> u64 {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn multithreaded SDK guest")
@@ -554,10 +568,11 @@ fn wait_for_process_exit(runtime: &Runtime, process_id: u64, timeout: Duration) 
     );
 }
 
-/// 4.2: wake delivery for multithreaded guests routes through notify on the
-/// parking word instead of driving the reactor. A worker parked on the shared
-/// wake word resumes in place when the host wakes a task — the process then
-/// exits on its own, with no embedder pumping and no reactor poll.
+/// 4.2: wake delivery for multithreaded guests routes through the wake
+/// bitmap and a wake-word notify instead of driving the reactor. A worker
+/// parked on the shared wake word resumes in place when the host wakes a
+/// task — the process then exits on its own, with no embedder pumping and no
+/// reactor poll.
 // scenario: guest-worker-pool/wake-delivery-by-notify/parked-task-resumes-in-place
 #[test]
 fn wake_delivery_notifies_parked_workers_without_driving_the_reactor() {
@@ -576,10 +591,10 @@ fn wake_delivery_notifies_parked_workers_without_driving_the_reactor() {
         "the parked guest must stay resident before the wake"
     );
 
-    // Deliver a wake from a poller thread: the notify path fires (ring
-    // enqueue + wake-word notify) and the parked worker resumes in place,
-    // returning from the worker entry so the process exits — the waking
-    // thread never drives the reactor.
+    // Deliver a wake from a poller thread: the pooled path fires (wake-bit
+    // set, wake-word bump and notify) and the parked worker resumes in
+    // place, returning from the worker entry so the process exits — the
+    // waking thread never drives the reactor.
     runtime.wake_guest_task(process_id, 7);
     wait_for_process_exit(&runtime, process_id, EXIT_BOUND);
     wait_for_guest_count(&runtime, 0, TEARDOWN_BOUND);
@@ -640,6 +655,9 @@ fn working_parked_worker_module(iterations: u32) -> String {
     (func (export "boot") (result i32)
       (i32.const {MAILBOX_BASE}) (i32.const {mailbox_len}) (call $mb)
       (i32.const {wake_word}) (i32.const 0) (i32.store)
+      ;; A pooled module carries a genuine notify opcode (the runtime's probe
+      ;; requires the atomics shape before provisioning a pool).
+      (drop (memory.atomic.notify (i32.const {wake_word}) (i32.const 1)))
       i32.const 0)
     (func (export "__selium_guest_worker") (param $id i32) (result i32)
       (local $i i32)

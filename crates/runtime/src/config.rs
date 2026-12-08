@@ -2,6 +2,8 @@ use std::{collections::HashSet, path::PathBuf};
 
 use selium_abi::{CapabilityGrant, EntrypointMetadata, ProcessId, ResourceClass};
 
+use crate::readiness::ReadinessMilestoneDeclaration;
+
 /// A single entrypoint argument, in declaration order.
 ///
 /// Integer arguments are carried by value; pointer arguments carry a byte
@@ -47,6 +49,14 @@ pub struct SystemGuestDescriptor {
     /// by name — a differently-named registry implementation composes the same
     /// way. It is bootstrap *wiring*, not authority: no hostcall is gated on it.
     pub discovery_service: bool,
+    /// Named readiness milestones this service publishes.
+    ///
+    /// Each declaration maps a host-observable trigger to a milestone name;
+    /// the runtime records the milestone when the trigger fires for this
+    /// process. An empty list leaves the service unobserved — bootstrap never
+    /// synthesises a milestone. Readiness is observation only: no start is
+    /// gated, reordered, or withheld.
+    pub readiness_milestones: Vec<ReadinessMilestoneDeclaration>,
 }
 
 /// Runtime bootstrap configuration.
@@ -118,6 +128,7 @@ impl SystemGuestDescriptor {
             tenant: None,
             handlers: Vec::new(),
             discovery_service: false,
+            readiness_milestones: Vec::new(),
         }
     }
 
@@ -199,6 +210,7 @@ mod tests {
             tenant: None,
             handlers: Vec::new(),
             discovery_service: false,
+            readiness_milestones: Vec::new(),
         };
         assert!(descriptor.arguments.is_empty());
     }

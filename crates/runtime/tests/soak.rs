@@ -146,6 +146,7 @@ fn discovery_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: true,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -189,6 +190,7 @@ fn host_guest_descriptor(cycle: usize) -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -238,6 +240,7 @@ fn provider_descriptor(runtime: &Runtime, cycle: usize) -> SystemGuestDescriptor
         ],
         tenant: Some("probe".to_string()),
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }
@@ -503,6 +506,7 @@ fn timer_probe_descriptor() -> SystemGuestDescriptor {
         )],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }

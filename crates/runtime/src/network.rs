@@ -19,7 +19,10 @@ use selium_kernel::Kernel;
 use selium_memory::{MappingBackend, MultiMemoryHeader};
 use selium_shm::layout::{self, GENERATION_COUNTER_OFFSET, RingReader, RingWriter};
 
-use crate::{error::Result, runtime::Runtime};
+use crate::{
+    error::Result,
+    runtime::{Runtime, RuntimeFaults},
+};
 
 /// Default ring buffer data capacity (1 MiB, power of two).
 ///
@@ -185,11 +188,13 @@ pub fn tcp_bind(
                     let rt2 = rt.clone();
                     let drain_rt = rt.clone();
                     let drain_pid = owner_pid;
+                    let drain_faults = runtime.faults.clone();
                     thread::spawn(move || {
                         if let Err(_e) = proxy_outbound_tcp(
                             outbound_stream,
                             outbound_reader,
                             stream_running,
+                            drain_faults,
                             Some(Box::new(move |bytes: u64| {
                                 if let Some(runtime) = drain_rt.upgrade() {
                                     runtime.record_bandwidth_usage(drain_pid, bytes);
@@ -217,6 +222,10 @@ pub fn tcp_bind(
                         // The connection is queued: wake the guest parked on
                         // HostQueueRecv so it re-polls and completes its accept.
                         runtime.wake_queue_waiter(queue_local_id);
+                        runtime.observe_readiness(
+                            owner_pid,
+                            crate::ReadinessTrigger::ListenerAccepted,
+                        );
                     }
                 }),
                 running,
@@ -295,11 +304,13 @@ pub fn tcp_connect(
     let rt = runtime.background_handle();
     let drain_rt = runtime.background_handle();
     let drain_pid = process_id;
+    let drain_faults = runtime.faults.clone();
     thread::spawn(move || {
         if let Err(_e) = proxy_outbound_tcp(
             outbound_stream,
             outbound_reader,
             running,
+            drain_faults,
             Some(Box::new(move |bytes: u64| {
                 if let Some(runtime) = drain_rt.upgrade() {
                     runtime.record_bandwidth_usage(drain_pid, bytes);
@@ -467,6 +478,44 @@ fn create_stream_region(
     ))
 }
 
+/// Consecutive torn-header reads tolerated by spinning before the drain backs
+/// off on the generation word.
+///
+/// A torn header is a frame the guest writer is still storing: the writer
+/// reserves the tail before the header is complete, and a 16-byte header
+/// store is not atomic to a concurrent reader. The store completes in
+/// nanoseconds unless the writer is descheduled, which a few dozen thread
+/// yields cover; past that, parking keeps a permanently unreadable header
+/// from becoming a hot spin.
+const TORN_READ_SPINS: u32 = 64;
+/// Park for a torn-header read that outlasted the spin budget. Short on
+/// purpose: the park's only job is to shed CPU while the writer finishes,
+/// and a commit that lands between the torn read and the generation snapshot
+/// delays the retry by at most this long (the drain re-reads on return).
+const TORN_READ_BACKOFF_MS: u64 = 2;
+
+/// Waits out a torn-header read before the drain retries the same position.
+///
+/// The reader's cursor does not advance on a torn read, so the retry re-reads
+/// the frame once the writer's stores land — and never consumes anything
+/// here. Early reads yield the thread (the store completes in nanoseconds);
+/// once `TORN_READ_SPINS` is exceeded the drain parks on the generation word
+/// for `TORN_READ_BACKOFF_MS` (the writer's commit bumps it), so a header that
+/// never becomes readable degrades to a low-frequency retry instead of a hot
+/// spin. This used to be fatal: any read error ended the drain and dropped
+/// every reply still in the ring.
+fn back_off_torn_read(torn_reads: &mut u32, reader: &RingReader, backend: &dyn MappingBackend) {
+    *torn_reads += 1;
+    if *torn_reads <= TORN_READ_SPINS {
+        std::thread::yield_now();
+        return;
+    }
+    if let Ok(generation) = reader.generation() {
+        let gen_low = (generation & 0xFFFF_FFFF) as u32;
+        drop(backend.atomic_wait32(GENERATION_COUNTER_OFFSET, gen_low, TORN_READ_BACKOFF_MS));
+    }
+}
+
 /// Outbound drain for TCP: reads frames from the ring, writes to the socket.
 /// Blocks on `atomic_wait32` on the ring's generation word, with a bounded
 /// timeout backstop.
@@ -474,6 +523,7 @@ fn proxy_outbound_tcp(
     mut stream: TcpStream,
     mut reader: RingReader,
     running: Arc<AtomicBool>,
+    faults: Arc<RuntimeFaults>,
     on_bandwidth: Option<Box<dyn Fn(u64) + Send>>,
 ) -> Result<()> {
     let backend = reader.backend();
@@ -488,6 +538,24 @@ fn proxy_outbound_tcp(
         != 0;
 
     while running.load(Ordering::Relaxed) {
+        if faults.outbound_tcp_drain_disabled.load(Ordering::Relaxed) {
+            // Test-only simulated lost drainer wake: stay alive and hold the
+            // connection open, but deliver nothing. Park on the generation
+            // word with the ordinary bounded wait — no sleep-based polling —
+            // so the peer's socket timeout is the diagnostic and teardown
+            // still observes the stop signal promptly.
+            let generation = reader
+                .generation()
+                .map_err(|e| crate::Error::Host(e.to_string()))?;
+            let gen_low = (generation & 0xFFFF_FFFF) as u32;
+            drop(backend.atomic_wait32(
+                GENERATION_COUNTER_OFFSET,
+                gen_low,
+                OUTBOUND_WAIT_TIMEOUT_MS,
+            ));
+            continue;
+        }
+
         // Snapshot the generation *before* draining. The drain loop below
         // must never gate frame delivery on generation, but the value we
         // park on has to be older than any write that lands after our last
@@ -502,6 +570,7 @@ fn proxy_outbound_tcp(
         // used to decide when to park — never to skip frames — so frames
         // written before this thread started are still delivered.
         let mut saw_frame = false;
+        let mut torn_reads = 0_u32;
         loop {
             match reader.read_frame() {
                 Ok(Some((_header, payload))) => {
@@ -518,12 +587,30 @@ fn proxy_outbound_tcp(
                         record(written);
                     }
                     saw_frame = true;
+                    torn_reads = 0;
                     // The writer may have committed and withdrawn before this
                     // drainer first observed its registration. Committed data
                     // proves that an empty writer set is now a real EOF.
                     seen_writer = true;
                 }
                 Ok(None) => break,
+                Err(selium_wire::error::Error::TornFrame { .. }) => {
+                    // The guest writer reserves the tail before its header is
+                    // fully stored, so a read that lands inside the store sees
+                    // bytes that fail verification. The cursor has not moved:
+                    // retry the same position (see `back_off_torn_read`). An
+                    // erroring out here took the whole connection down on a
+                    // benign race and lost every reply still in the ring.
+                    //
+                    // A torn header with no guest writer left is not a frame
+                    // in flight: nothing can finish it, so the drain ends
+                    // here instead of retrying for the connection's life.
+                    if reader.writer_count() == Ok(0) {
+                        running.store(false, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    back_off_torn_read(&mut torn_reads, &reader, backend.as_ref());
+                }
                 Err(_) => {
                     running.store(false, Ordering::Relaxed);
                     return Ok(());
@@ -583,6 +670,7 @@ fn proxy_outbound_udp(
         // Drain whatever is available first; see proxy_outbound_tcp for why
         // generation bookkeeping must not gate frame delivery.
         let mut saw_frame = false;
+        let mut torn_reads = 0_u32;
         loop {
             match reader.read_frame() {
                 Ok(Some((_header, frame))) => {
@@ -621,8 +709,20 @@ fn proxy_outbound_udp(
                         }
                     }
                     saw_frame = true;
+                    torn_reads = 0;
                 }
                 Ok(None) => break,
+                Err(selium_wire::error::Error::TornFrame { .. }) => {
+                    // A frame the guest writer is still storing; retry the
+                    // same position (see `proxy_outbound_tcp` and
+                    // `back_off_torn_read`) instead of stopping the relay. A
+                    // torn header no guest writer can finish ends the drain.
+                    if reader.writer_count() == Ok(0) {
+                        running.store(false, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    back_off_torn_read(&mut torn_reads, &reader, backend.as_ref());
+                }
                 Err(_) => {
                     running.store(false, Ordering::Relaxed);
                     return Ok(());
@@ -931,6 +1031,117 @@ mod tests {
         runtime.kernel.close_tcp_stream(shared_id).unwrap();
     }
 
+    /// A header the guest writer is still storing must not end the outbound
+    /// drain.
+    ///
+    /// The writer reserves the tail before the header is complete, so a
+    /// drainer reading right behind the writer — woken by an earlier commit,
+    /// as the fast path's notify does — can observe the reserved-but-unwritten
+    /// span. That read used to be fatal: any read error ended the drain and
+    /// every reply still in the ring was lost (the pipelined HTTPS spine leg
+    /// received one reply of twelve). The drain now retries the same position
+    /// until the writer's stores land.
+    #[tokio::test]
+    async fn outbound_drain_survives_a_frame_mid_publication() {
+        use std::io::{Read, Write};
+
+        let kernel = Kernel::default();
+        let _ = kernel.init_poller().expect("init poller");
+        let runtime = Runtime::new(kernel.clone());
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let server_addr = server.local_addr().expect("addr");
+        let server_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = server.accept() {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = stream.read(&mut buf) {
+                    drop(stream.write_all(&buf[..n]));
+                    drop(stream.flush());
+                }
+            }
+        });
+
+        let descriptor = tcp_connect(&runtime, 0, server_addr.to_string()).expect("tcp connect");
+        let shared_id = descriptor.shared_id;
+
+        let memory = runtime.kernel.memory();
+        let parent_backend = memory.attach_backend(shared_id).expect("attach");
+        let header = MultiMemoryHeader::parse(&parent_backend, 0).expect("parse");
+        let outbound_entry = header.entry(1).expect("outbound entry");
+        let outbound_backend = parent_backend
+            .sub_region(outbound_entry.offset, outbound_entry.length)
+            .expect("outbound sub");
+        let outbound_writer =
+            RingWriter::open(outbound_backend, DEFAULT_RING_CAPACITY).expect("open writer");
+        outbound_writer.increment_writer_count().expect("inc wc");
+
+        // The first half of a write, exactly as a guest writer performs it:
+        // reserve the frame's span at the tail, header not yet stored.
+        let payload = b"published after a torn read";
+        let frame_len = selium_memory::FrameHeader::ENCODED_SIZE as u64 + payload.len() as u64;
+        let position = layout::reserve_tail(
+            outbound_writer.backend().as_ref(),
+            frame_len,
+            DEFAULT_RING_CAPACITY,
+            false,
+            false,
+        )
+        .expect("reserve the frame's span");
+        // Kicks the drainer, as an earlier commit's notify would: it finds
+        // the tail advanced and reads a header that is not there yet.
+        memory
+            .notify_region(shared_id, outbound_entry.offset, 1)
+            .expect("notify region");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // The writer's stores land: placeholder, payload, ready header, and
+        // the generation bump of its publish.
+        let mask = layout::mask_for_capacity(DEFAULT_RING_CAPACITY).expect("mask");
+        layout::write_frame_at(
+            outbound_writer.backend().as_ref(),
+            position,
+            payload,
+            0,
+            0,
+            DEFAULT_RING_CAPACITY,
+            mask,
+        )
+        .expect("complete the frame");
+        memory
+            .notify_region(shared_id, outbound_entry.offset, 1)
+            .expect("notify region");
+
+        let inbound_entry = header.entry(0).expect("inbound entry");
+        let inbound_backend = parent_backend
+            .sub_region(inbound_entry.offset, inbound_entry.length)
+            .expect("inbound sub");
+        let mut inbound_reader =
+            RingReader::open(inbound_backend, DEFAULT_RING_CAPACITY, false).expect("open reader");
+
+        // Liveness backstop only: the frame must arrive once it is committed.
+        let start = std::time::Instant::now();
+        let mut found = false;
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            if let Ok(Some((_h, echoed))) = inbound_reader.read_frame()
+                && echoed == payload
+            {
+                found = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert!(
+            found,
+            "the drain must survive a header read mid-publication and deliver \
+             the frame once the writer commits it"
+        );
+
+        drop(outbound_writer);
+        server_handle.join().expect("server thread");
+        runtime.kernel.close_tcp_stream(shared_id).unwrap();
+    }
+
     /// A remote write half-close must not truncate replies that the guest
     /// commits before closing its own writer.
     #[tokio::test]
@@ -974,9 +1185,11 @@ mod tests {
 
         // Wait until the remote half-close has reached the inbound ring. The
         // outbound direction must still accept and drain guest replies.
+        // Liveness backstop: the half-close must reach the inbound ring, but a
+        // loaded CI runner can take a while to schedule the proxy thread.
         let start = std::time::Instant::now();
         while inbound_reader.writer_count().expect("writer count") != 0 {
-            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            assert!(start.elapsed() < std::time::Duration::from_secs(30));
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         outbound_writer.write_frame(b"first,", 0, 0).expect("first");

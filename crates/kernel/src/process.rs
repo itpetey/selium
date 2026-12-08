@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -24,6 +24,66 @@ pub(crate) struct LogChannelState {
     pub(crate) read_position: u64,
 }
 
+/// Log records retained per process by the host-side observation mirror.
+///
+/// Sized generously above any legitimate test's log volume; a guest that
+/// publishes more is truncated oldest-first, which the `guest-log-transport`
+/// retention scenario asserts.
+pub(crate) const LOG_MIRROR_RECORDS_PER_PROCESS: usize = 4096;
+
+/// Process mirrors retained at once. A long-lived runtime reaps many processes;
+/// keeping every mirror for ever would grow without bound, so the oldest
+/// process mirror is dropped once this many are held. Test-scale runs stay far
+/// below it.
+pub(crate) const LOG_MIRROR_MAX_PROCESSES: usize = 1024;
+
+/// Host-side per-process observation mirror for admitted log records.
+///
+/// It is populated in [`ProcessTable::drain_log_channel`], the host's only
+/// admission path for frames a guest publishes to its log ring, and is
+/// independent of the ring's
+/// reader position and of the process record's lifetime: a record the ring (or
+/// the exit path) has since overwritten or consumed stays observable here.
+#[derive(Default)]
+pub(crate) struct LogMirror {
+    records: HashMap<ProcessId, VecDeque<Vec<u8>>>,
+    /// Insertion order of mirrored processes, for bounded eviction.
+    order: VecDeque<ProcessId>,
+}
+
+impl LogMirror {
+    fn append(&mut self, process_id: ProcessId, frames: &[Vec<u8>]) {
+        if frames.is_empty() {
+            return;
+        }
+        if !self.records.contains_key(&process_id) {
+            self.order.push_back(process_id);
+            if self.order.len() > LOG_MIRROR_MAX_PROCESSES
+                && let Some(evicted) = self.order.pop_front()
+            {
+                self.records.remove(&evicted);
+            }
+            self.records.insert(process_id, VecDeque::new());
+        }
+        let Some(buffer) = self.records.get_mut(&process_id) else {
+            return;
+        };
+        for frame in frames {
+            if buffer.len() == LOG_MIRROR_RECORDS_PER_PROCESS {
+                buffer.pop_front();
+            }
+            buffer.push_back(frame.clone());
+        }
+    }
+
+    fn read(&self, process_id: ProcessId) -> Vec<Vec<u8>> {
+        self.records
+            .get(&process_id)
+            .map(|records| records.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
 pub(crate) struct ProcessState {
     pub(crate) module_id: String,
     pub(crate) entrypoint: String,
@@ -38,6 +98,7 @@ pub(crate) struct ProcessTableInner {
     pub(crate) activity_log: Mutex<Vec<ActivityEvent>>,
     pub(crate) activity_log_changed: Condvar,
     pub(crate) guest_logs: Mutex<Vec<GuestLogEntry>>,
+    pub(crate) log_mirror: Mutex<LogMirror>,
     pub(crate) metering: Mutex<HashMap<ProcessId, MeteringObservation>>,
     pub(crate) next_process_id: AtomicU64,
     pub(crate) id_seed: u64,
@@ -51,6 +112,7 @@ impl ProcessTable {
                 activity_log: Mutex::new(Vec::new()),
                 activity_log_changed: Condvar::new(),
                 guest_logs: Mutex::new(Vec::new()),
+                log_mirror: Mutex::new(LogMirror::default()),
                 metering: Mutex::new(HashMap::new()),
                 next_process_id: AtomicU64::new(0),
                 id_seed,
@@ -252,6 +314,10 @@ impl ProcessTable {
     /// Handles overwrite gracefully: if the read position has been overtaken
     /// by the writer, the drain snaps forward to the newest window and skips
     /// the records that were already overwritten.
+    ///
+    /// Every frame accepted by this drain is also appended to the process's
+    /// host-side observation mirror ([`Self::read_log_mirror`]), so the record
+    /// stays observable after the ring overwrites it or the process exits.
     pub fn drain_log_channel(&self, process_id: ProcessId) -> Result<Vec<Vec<u8>>> {
         let mut processes = self.inner.processes.lock();
         let process = processes
@@ -279,7 +345,36 @@ impl ProcessTable {
 
         state.read_position = read_pos;
 
+        // Mirror at admission: the drain is the host's only admission path
+        // for log frames, so the mirror cannot miss a record the host
+        // admitted. Records the ring overwrote before any drain are not
+        // retained (a Drop ring cannot be protected by any reader).
+        if !frames.is_empty() {
+            self.inner.log_mirror.lock().append(process_id, &frames);
+        }
+
         Ok(frames)
+    }
+
+    /// Returns every log frame retained by the process's observation mirror.
+    ///
+    /// The mirror is per process and outlives both ring overwrite and process
+    /// exit/reap. It is bounded: the most recent
+    /// `LOG_MIRROR_RECORDS_PER_PROCESS` records are retained per process.
+    /// Returns an empty vector for a process that never published or is
+    /// unknown.
+    pub fn read_log_mirror(&self, process_id: ProcessId) -> Vec<Vec<u8>> {
+        self.inner.log_mirror.lock().read(process_id)
+    }
+
+    /// Refreshes the process's log mirror from its channel, then returns it.
+    ///
+    /// This is the observer-facing entry point: draining is best effort,
+    /// because a process that has already exited has no channel left while its
+    /// earlier records remain durable in the mirror.
+    pub fn observe_log_mirror(&self, process_id: ProcessId) -> Vec<Vec<u8>> {
+        drop(self.drain_log_channel(process_id));
+        self.read_log_mirror(process_id)
     }
 
     /// Returns the capability grants assigned to a process.
@@ -374,6 +469,201 @@ mod tests {
         );
         assert!(processes.read_activity_from(0).len() >= 2);
         assert!(processes.read_activity_from(usize::MAX).is_empty());
+    }
+
+    use std::sync::Arc;
+
+    use selium_memory::{MappingBackend, RING_HEADER_SIZE};
+    use selium_shm::layout::{self, RingWriter};
+
+    /// Builds a bare log ring for `process_id` and registers it as the
+    /// process's log channel, returning a writer over the same region.
+    fn log_channel_ring(kernel: &Kernel, process_id: ProcessId, capacity: u64) -> RingWriter {
+        let memory = kernel.memory();
+        let (backend, shared_id) = memory
+            .allocate_backend((RING_HEADER_SIZE + capacity) as u32)
+            .expect("allocate log ring");
+        layout::init_ring(&backend).expect("initialise ring");
+        layout::store_capacity(&backend, capacity).expect("store capacity");
+        kernel
+            .processes()
+            .register_log_channel(&memory, process_id, shared_id)
+            .expect("register log channel");
+        let writer: Arc<dyn MappingBackend> =
+            Arc::new(memory.attach_backend(shared_id).expect("attach writer"));
+        RingWriter::open(writer, capacity).expect("open writer")
+    }
+
+    // scenario: guest-log-transport/durable-host-side-observation-of-log-records/mirrored-record-survives-ring-overwrite
+    #[test]
+    fn mirror_retains_records_after_the_ring_overwrites_them() {
+        let kernel = Kernel::default();
+        let process = kernel
+            .processes()
+            .start_process("module", "main", Vec::new());
+        let capacity = 256;
+        let writer = log_channel_ring(&kernel, process.local_id, capacity);
+
+        writer.write_frame(b"first", 0, 0).expect("write first");
+        let drained = kernel
+            .processes()
+            .drain_log_channel(process.local_id)
+            .expect("drain first");
+        assert_eq!(drained, vec![b"first".to_vec()]);
+
+        // Publish more than the ring can hold without draining. The live ring
+        // overwrites (and skips) the first record; the mirror already holds it.
+        let payload = [7u8; 64];
+        for _ in 0..(capacity / 64 + 2) {
+            writer.write_frame(&payload, 0, 0).expect("write overflow");
+        }
+        let after_overwrite = kernel
+            .processes()
+            .drain_log_channel(process.local_id)
+            .expect("drain after overwrite");
+        assert!(
+            !after_overwrite.iter().any(|frame| frame == b"first"),
+            "the live ring should have overwritten the first record"
+        );
+
+        let mirror = kernel.processes().read_log_mirror(process.local_id);
+        assert!(
+            mirror.iter().any(|frame| frame == b"first"),
+            "the mirror must retain a record the ring has overwritten"
+        );
+    }
+
+    // scenario: guest-log-transport/durable-host-side-observation-of-log-records/admission-caveat-is-honest
+    #[test]
+    fn records_overwritten_before_any_drain_are_not_retained() {
+        let kernel = Kernel::default();
+        let process = kernel
+            .processes()
+            .start_process("module", "main", Vec::new());
+        let capacity = 256;
+        let writer = log_channel_ring(&kernel, process.local_id, capacity);
+
+        // Publish more than the ring can hold WITHOUT any drain in between:
+        // the ring overwrites the early records before the host ever admits
+        // them, so the mirror's guarantee — which starts at host admission,
+        // not at publication — cannot cover them.
+        writer
+            .write_frame(b"lost-early", 0, 0)
+            .expect("write early");
+        let payload = [9u8; 64];
+        for _ in 0..(capacity / 64 + 2) {
+            writer.write_frame(&payload, 0, 0).expect("write overflow");
+        }
+        let drained = kernel
+            .processes()
+            .drain_log_channel(process.local_id)
+            .expect("drain after overwrite");
+        assert!(
+            !drained.iter().any(|frame| frame == b"lost-early"),
+            "the live ring should have overwritten the early record"
+        );
+
+        let mirror = kernel.processes().read_log_mirror(process.local_id);
+        assert!(
+            !mirror.iter().any(|frame| frame == b"lost-early"),
+            "the mirror starts at host admission: a record the ring \
+             overwrote before any drain is not retained"
+        );
+        assert!(
+            mirror
+                .iter()
+                .any(|frame| frame.as_slice() == payload.as_slice()),
+            "records the host did admit remain observable"
+        );
+    }
+
+    // scenario: guest-log-transport/durable-host-side-observation-of-log-records/mirrored-records-survive-process-exit
+    #[test]
+    fn mirror_retains_records_after_process_exit_and_reap() {
+        let kernel = Kernel::default();
+        let process = kernel
+            .processes()
+            .start_process("module", "main", Vec::new());
+        let writer = log_channel_ring(&kernel, process.local_id, 256);
+
+        writer.write_frame(b"before-exit", 0, 0).expect("write");
+
+        // The exit path drains the remaining frames into the process-exited
+        // activity record, then releases the channel. After that, the channel
+        // drain has nothing to return, but the mirror still has the record.
+        let tail = kernel
+            .processes()
+            .drain_log_channel(process.local_id)
+            .expect("exit drain");
+        assert_eq!(tail, vec![b"before-exit".to_vec()]);
+        kernel
+            .processes()
+            .stop_process(process.local_id)
+            .expect("stop process");
+        kernel.processes().release_log_channel(process.local_id);
+        assert!(
+            kernel
+                .processes()
+                .drain_log_channel(process.local_id)
+                .expect("drain released channel")
+                .is_empty()
+        );
+        assert!(
+            kernel
+                .processes()
+                .read_log_mirror(process.local_id)
+                .iter()
+                .any(|frame| frame == b"before-exit"),
+            "the mirror must outlive the released channel"
+        );
+
+        kernel
+            .processes()
+            .reap_process(process.local_id)
+            .expect("reap process");
+        assert!(
+            kernel
+                .processes()
+                .read_log_mirror(process.local_id)
+                .iter()
+                .any(|frame| frame == b"before-exit"),
+            "the mirror must outlive the reaped process record"
+        );
+    }
+
+    // scenario: guest-log-transport/durable-host-side-observation-of-log-records/mirror-is-bounded-per-process
+    #[test]
+    fn mirror_retention_is_bounded_per_process() {
+        let kernel = Kernel::default();
+        let process = kernel
+            .processes()
+            .start_process("module", "main", Vec::new());
+        let writer = log_channel_ring(&kernel, process.local_id, 256);
+
+        let total = LOG_MIRROR_RECORDS_PER_PROCESS + 10;
+        for index in 0..total {
+            writer
+                .write_frame(&(index as u64).to_le_bytes(), 0, 0)
+                .expect("write record");
+            kernel
+                .processes()
+                .drain_log_channel(process.local_id)
+                .expect("drain record");
+        }
+
+        let mirror = kernel.processes().read_log_mirror(process.local_id);
+        assert_eq!(mirror.len(), LOG_MIRROR_RECORDS_PER_PROCESS);
+        let first = u64::from_le_bytes(mirror[0].clone().try_into().expect("u64 record"));
+        assert_eq!(first, 10, "the oldest records are dropped first");
+        let last = u64::from_le_bytes(
+            mirror
+                .last()
+                .expect("non-empty mirror")
+                .clone()
+                .try_into()
+                .expect("u64 record"),
+        );
+        assert_eq!(last, (total - 1) as u64);
     }
 }
 

@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Build every crate in ./crates/ with the default (host) target, then every
 # crate in ./guests/ and ./integration/ with the wasm32-unknown-unknown target.
-# Finally, rebuild the net-demo guest with genuine wasm atomics (nightly +
-# shared memory), which the ignored `fastpath_wake` test requires. The atomics
-# artifact is
-# written to a distinct `selium_net_demo_atomics.wasm` (cargo can only emit
-# `selium_net_demo.wasm` for a crate named selium-net-demo, so the atomics
-# module is copied aside), and the plain `selium_net_demo.wasm` is restored
-# afterward — two artifact flavours cannot safely share one output path.
+# Finally, rebuild the net-demo and mt-demo fixtures and the eleven system
+# guests on the nightly atomics path (shared memory), which the worker-pool
+# tests require. The net-demo atomics artifact is written to a distinct
+# `selium_net_demo_atomics.wasm` (cargo can only emit `selium_net_demo.wasm`
+# for a crate named selium-net-demo, so the atomics module is copied aside),
+# and the plain `selium_net_demo.wasm` is restored afterward — two artifact
+# flavours cannot safely share one output path. The system guests need no
+# second path: their plain stable build is a cooperative module, and the
+# atomics pass overwrites it with the shipped (pooled) shape in release.
 #
 # Only workspace members are built: cargo metadata is used to skip crates that
 # exist on disk but are not (yet) listed in the root workspace `members`.
@@ -15,10 +17,11 @@
 
 set -euo pipefail
 
-# `--atomics-only` builds just the nightly atomics net-demo guest. That is
-# what `scripts/test.sh -- --ignored` runs inside the container: the plain
-# guests are built on the fly by their own tests via `read_guest_wasm`, so
-# only the atomics flavour (which no test builds for itself) needs seeding.
+# `--atomics-only` builds just the nightly atomics prerequisites: the net-demo
+# and mt-demo fixtures and the eleven system guests. That is what
+# `scripts/test.sh -- --ignored` runs inside the container: the plain guests
+# are built on the fly by their own tests via `read_guest_wasm`, so only the
+# atomics flavours (which no test builds for itself) need seeding.
 ATOMICS_ONLY=0
 if [[ "${1:-}" == "--atomics-only" ]]; then
   ATOMICS_ONLY=1
@@ -124,19 +127,29 @@ build_dir() {
 # - `--shared-memory` / `--max-memory` declare memory 0 shared with a maximum
 #   (the wasmtiny validator requirement). They only affect the final link.
 #
-# - `.cargo/config.toml` appends its own wasm32 `getrandom_backend="custom"`
-#   rustflag; it is combined with (never replaced by) the RUSTFLAGS below.
+# - `.cargo/config.toml` sets the wasm32 `getrandom_backend="custom"` cfg for
+#   the ordinary builds. Setting `RUSTFLAGS` in the environment overrides the
+#   config's rustflags, so the atomics flag string below carries that cfg
+#   explicitly; without it the guest links getrandom's browser `wasm_js`
+#   backend and imports `__wbindgen_placeholder__`, which the runtime does not
+#   provide.
 ATOMICS_RUSTFLAGS="\
 -C target-feature=+atomics,+bulk-memory,+mutable-globals \
 -C link-arg=--shared-memory \
--C link-arg=--max-memory=1073741824"
+-C link-arg=--max-memory=1073741824 \
+-C link-arg=--export=__tls_base \
+-C link-arg=--export=__wasm_init_tls \
+-C link-arg=--export=__tls_size \
+-C link-arg=--export=__tls_align \
+--cfg getrandom_backend=\"custom\""
 
-build_atomics_guest() {
-  local target="wasm32-unknown-unknown"
+# Fails loudly when the atomics recipe's toolchain prerequisites are absent.
+# Every atomics build needs nightly (for `-Zbuild-std`) with the rust-src
+# component and the wasm target; a missing prerequisite is a setup error, not
+# a test failure.
+require_nightly_build_std() {
+  local target="$1"
   local sysroot
-  # Respect `CARGO_TARGET_DIR` (set to the container's persistent `/target`
-  # volume by scripts/test.sh); fall back to the workspace-local `target/`.
-  local target_root="${CARGO_TARGET_DIR:-$ROOT/target}"
 
   if ! rustc +"$NIGHTLY" --version >/dev/null 2>&1; then
     echo "error: the atomics guest build needs a nightly toolchain" >&2
@@ -150,6 +163,15 @@ build_atomics_guest() {
     echo "  rustup component add rust-src --toolchain '$NIGHTLY'" >&2
     exit 1
   fi
+}
+
+build_atomics_guest() {
+  local target="wasm32-unknown-unknown"
+  # Respect `CARGO_TARGET_DIR` (set to the container's persistent `/target`
+  # volume by scripts/test.sh); fall back to the workspace-local `target/`.
+  local target_root="${CARGO_TARGET_DIR:-$ROOT/target}"
+
+  require_nightly_build_std "$target"
 
   # The plain guest build above may have left a non-atomics artifact at the
   # shared output path; removing it first forces cargo to re-emit the cached
@@ -192,11 +214,7 @@ build_mt_demo_guest() {
   local target="wasm32-unknown-unknown"
   local target_root="${CARGO_TARGET_DIR:-$ROOT/target}"
 
-  if ! rustc +"$NIGHTLY" --version >/dev/null 2>&1; then
-    echo "error: the mt-demo atomics build needs a nightly toolchain" >&2
-    echo "  rustup toolchain install '$NIGHTLY' --component rust-src --target $target" >&2
-    exit 1
-  fi
+  require_nightly_build_std "$target"
 
   echo "Building atomics mt-demo guest"
   rm -f "$target_root/$target/debug/selium_mt_demo.wasm"
@@ -211,9 +229,55 @@ build_mt_demo_guest() {
     "$target_root/$target/debug/selium_mt_demo_atomics.wasm"
 }
 
+# ---------------------------------------------------------------------------
+# System-guest atomics build
+# ---------------------------------------------------------------------------
+# The platform's system guests opt into `selium-guest/multithreaded` in their
+# manifests and export the worker entry only when the whole dependency graph is
+# compiled with `+atomics` and linked shared. This pass produces the artifacts
+# the runtime classifies as pooled, so the spines exercise the shipped shape
+# rather than the cooperative fallback. It builds release only: that is the
+# profile the spine tests read (the interpreted TLS paths are too slow in
+# debug), while the failure lanes' debug readers build the same recipe on
+# demand through the test harness.
+SYSTEM_GUESTS=(
+  selium-discovery
+  selium-store
+  selium-identity
+  selium-accountant
+  selium-control-plane
+  selium-bridge
+  selium-bridge-channel
+  selium-connector-dns
+  selium-connector-http
+  selium-connector-quic
+  selium-http-demo
+)
+
+build_system_guests_atomics() {
+  local target="wasm32-unknown-unknown"
+  local packages=()
+  local guest
+
+  require_nightly_build_std "$target"
+
+  for guest in "${SYSTEM_GUESTS[@]}"; do
+    packages+=("-p" "$guest")
+  done
+
+  echo "Building ${#SYSTEM_GUESTS[@]} atomics system guests"
+  RUSTFLAGS="$ATOMICS_RUSTFLAGS -C link-arg=--export=__stack_pointer" \
+    cargo +"$NIGHTLY" build -Zbuild-std=std,panic_abort \
+      --release \
+      --target "$target" \
+      "${packages[@]}" \
+      --features selium-guest/nightly-wasm-atomics
+}
+
 if [ "$ATOMICS_ONLY" = "1" ]; then
   build_atomics_guest
   build_mt_demo_guest
+  build_system_guests_atomics
   exit 0
 fi
 
@@ -222,3 +286,4 @@ build_dir guests --target wasm32-unknown-unknown
 build_dir integration --target wasm32-unknown-unknown
 build_atomics_guest
 build_mt_demo_guest
+build_system_guests_atomics

@@ -31,7 +31,7 @@ if ! command -v cargo-fuzz >/dev/null 2>&1; then
   exit 2
 fi
 if ! rustc +"$NIGHTLY" --version >/dev/null 2>&1; then
-  echo "fuzz-smoke: install the pinned nightly with rustup toolchain install $NIGHTLY" >&2
+  echo "fuzz-smoke: install the nightly with rustup toolchain install $NIGHTLY" >&2
   exit 2
 fi
 

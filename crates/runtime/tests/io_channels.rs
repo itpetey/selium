@@ -246,6 +246,7 @@ fn spawn_guest(runtime: &Runtime, name: &str) -> ProcessId {
                 )],
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             state_dir: None,

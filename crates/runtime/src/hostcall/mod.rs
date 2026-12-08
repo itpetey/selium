@@ -32,6 +32,12 @@ mod volume;
 /// memory without bound; other processes retain their own independent budget.
 pub(crate) const MAX_OPERATIONS_PER_PROCESS: usize = 1024;
 
+/// Default deadline for a parked host-queue receive.
+///
+/// The timer driver completes the operation at this deadline even when no
+/// sender and no other wake arrives, so a receiver cannot park for ever.
+pub(crate) const HOST_QUEUE_RECV_TIMEOUT_MS: u64 = 30_000;
+
 #[derive(Debug, Clone)]
 pub(crate) enum HostOperationState {
     Dispatching,

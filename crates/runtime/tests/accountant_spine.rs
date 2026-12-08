@@ -35,7 +35,9 @@ use selium_accountant::{
     ACCOUNTANT_ENTRYPOINT, BOOKKEEPER_ENTRYPOINT, LEDGER_LOG, LedgerRecord, accountant_grants,
     bookkeeper_grants,
 };
-use selium_runtime::{Runtime, RuntimeConfig, SystemGuestDescriptor};
+use selium_runtime::{
+    ReadinessMilestoneDeclaration, ReadinessTrigger, Runtime, RuntimeConfig, SystemGuestDescriptor,
+};
 use spine_common::{
     StateRoot, discovery_descriptor, read_wasm, runtime_in_state_root, store_descriptor,
 };
@@ -65,6 +67,14 @@ fn accounting_descriptor(
         grants,
         tenant: None,
         discovery_service: false,
+        // Both accounting entrypoints serve a resource before they do
+        // anything else (the narrowing table, the bucket topic), which is
+        // the host-visible step a ledger that fails to replay never reaches:
+        // an accountant that exits before it fails bootstrap by name.
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "route-ready",
+            ReadinessTrigger::RouteReady,
+        )],
         handlers: Vec::new(),
     }
 }
@@ -104,6 +114,7 @@ async fn accounting_loop_reaches_the_ledger_and_denies_over_ceiling() {
             state_dir: state.config_dir(),
         })
         .unwrap_or_else(|error| panic!("bootstrap accounting spine: {error}"));
+    spine_common::assert_system_guests_pooled(&runtime, &report);
 
     let find = |name: &str| {
         report
@@ -246,6 +257,7 @@ fn workload_descriptor() -> SystemGuestDescriptor {
         )],
         tenant: Some(TENANT.to_string()),
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     }
 }

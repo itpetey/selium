@@ -372,6 +372,7 @@ mod tests {
                 grants: Vec::new(),
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             })
             .expect("spawn boundary guest");

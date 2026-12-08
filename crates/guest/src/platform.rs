@@ -1,3 +1,10 @@
+/// The cooperative ring drain wakes tasks directly; the pooled build takes the
+/// wake bitmap instead and never calls this.
+#[cfg(not(all(
+    target_arch = "wasm32",
+    feature = "multithreaded",
+    target_feature = "atomics"
+)))]
 use crate::async_runtime::wake_task;
 
 static mut MAILBOX: [u32; MAILBOX_WORDS] = [0; MAILBOX_WORDS];
@@ -7,6 +14,53 @@ const MAILBOX_WORDS: usize = selium_abi::mailbox::BYTE_LEN / 4;
 /// of it on every reactor entry would wipe host-enqueued wakes (the ring,
 /// flag, head, and tail) that arrived between polls.
 static MAILBOX_ZEROED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test-only opt-in (native test builds) that puts the mailbox on the pooled
+/// wake-bitmap carrier. The pooled drain and pending-check are compiled for
+/// `wasm32` + `multithreaded` + `atomics`; without this seam a native test
+/// can only exercise the cooperative ring, so the pooled path — the one the
+/// worker-pool guests run — has no fast regression. See
+/// [`mailbox_carrier_is_bitmap`].
+#[cfg(all(test, not(target_arch = "wasm32")))]
+static TEST_FORCE_POOLED_MAILBOX: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Serialises every test that touches the shared mailbox or selects its
+/// carrier (native test builds). The mailbox and the carrier flag are
+/// process-global: a pooled scenario in one test module must not interleave
+/// with another module's mailbox assertions.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+static TEST_MAILBOX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes the mailbox test lock (native test builds). Held for the duration
+/// of any scenario that flips the carrier or asserts on mailbox state.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn lock_mailbox_for_test() -> std::sync::MutexGuard<'static, ()> {
+    TEST_MAILBOX_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether a test has put the mailbox on the pooled carrier (native test
+/// builds). The pooled-path regressions also read this to model the pooled
+/// build's semantics exactly — no ambient-task attribution, region-addressed
+/// generation wakes — rather than the cooperative build's.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn pooled_carrier_forced() -> bool {
+    mailbox_carrier_is_bitmap()
+}
+
+/// True when the mailbox's wake carrier is the pooled lossless bitmap. In
+/// native **test** builds the pooled drain is compiled in (see the cfg on
+/// `drain_wake_bitmap`) but not selected by any build fact, so this reports
+/// the test opt-in instead: the executor regressions drive the real pooled
+/// drain (bitmap take, `wake_bitmap_tasks`, park on the wake word) without a
+/// wasm toolchain. Every other configuration derives the carrier from its
+/// build facts directly at the call site.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn mailbox_carrier_is_bitmap() -> bool {
+    TEST_FORCE_POOLED_MAILBOX.load(std::sync::atomic::Ordering::Acquire)
+}
 /// Liveness bound for a worker parked on the shared wake word, in
 /// nanoseconds (250 ms): a worker that misses a notify — e.g. a stop or
 /// exit signal delivered while it was between its exit-check and its waiter
@@ -54,6 +108,7 @@ unsafe extern "C" {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 thread_local! {
+    // thread-local-policy: not-wasm32 — never compiled into a guest module.
     static NATIVE_HOSTCALLS: std::cell::RefCell<NativeHostcallState> =
         std::cell::RefCell::new(NativeHostcallState {
             next_operation: 1,
@@ -67,10 +122,11 @@ pub fn process_id() -> u64 {
     unsafe { selium_process_id() }
 }
 
-/// Bumps the host-visible parking word of `task_id` — the mirror of the
-/// task's internal wake counter in the shared ABI layout. Returns the
-/// previous value, or `None` when the task id is beyond the parking-word
-/// table (those tasks fall back to the ring mailbox wake path).
+/// Bumps the guest-side mirror of `task_id`'s wake counter in the shared ABI
+/// layout. Returns the previous value, or `None` when the task id is beyond
+/// the parking-word table. The mirror is observability only: the host
+/// neither reads nor writes it (the wake bitmap is the carrier), so no wake
+/// path depends on it.
 pub(crate) fn bump_task_parking_word(task_id: selium_abi::TaskId) -> Option<u32> {
     let offset = selium_abi::mailbox::parking_word_offset(task_id)?;
     // SAFETY: `offset` is a bounds-checked mailbox constant within the
@@ -115,19 +171,84 @@ pub(crate) fn install_native_hostcall_script(script: NativeHostcallScript) {
     });
 }
 
-/// Returns whether the host has queued mailbox wakes (the ring holds unread
-/// entries: `head != tail`).
+/// Returns whether a wake is pending for this guest.
 ///
-/// Used as a futex-style re-check before a worker parks: a wake that arrived
-/// after the last drain must keep the worker running rather than park. Derived
-/// from the ring indices, not the advisory flag, so a host enqueue whose flag
-/// set raced a drain's flag clear can never be missed (see [`drain_mailbox`]).
+/// A pooled guest reads the wake bitmap (any non-zero word); a cooperative
+/// guest reads the ring (`head != tail`). Used as the futex-style re-check
+/// before a worker parks: a wake that arrived after the last drain must keep
+/// the worker running rather than park. Derived from the carrier itself, never
+/// the advisory flag, so a host write racing a drain's flag clear cannot be
+/// missed (see [`drain_mailbox`]).
 pub(crate) fn mailbox_has_pending() -> bool {
-    // SAFETY: the head offset is a valid mailbox constant, so `mailbox_cell`
-    // returns a valid cell.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    {
+        // Native test build: the carrier is selectable per scenario.
+        if mailbox_carrier_is_bitmap() {
+            return bitmap_has_pending();
+        }
+        ring_pending()
+    }
+    #[cfg(all(
+        target_arch = "wasm32",
+        feature = "multithreaded",
+        target_feature = "atomics"
+    ))]
+    {
+        bitmap_has_pending()
+    }
+    #[cfg(not(any(
+        all(test, not(target_arch = "wasm32")),
+        all(
+            target_arch = "wasm32",
+            feature = "multithreaded",
+            target_feature = "atomics"
+        )
+    )))]
+    {
+        ring_pending()
+    }
+}
+
+/// Pooled carrier: any non-zero word in the wake bitmap means a task wake is
+/// undelivered. Derived from the carrier itself, never an advisory word, so
+/// a host write racing a drain's take cannot be missed (see
+/// [`drain_wake_bitmap`]).
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        feature = "multithreaded",
+        target_feature = "atomics"
+    )
+))]
+fn bitmap_has_pending() -> bool {
+    (0..selium_abi::mailbox::WAKE_BITS_WORDS).any(|index| {
+        // SAFETY: `index` is within the bitmap, so `mailbox_cell` returns
+        // a valid cell.
+        let cell = unsafe { mailbox_cell(selium_abi::mailbox::wake_bit_word(index)) };
+        // SAFETY: `cell` points to a valid AtomicU32 within the mailbox.
+        unsafe { (*cell).load(std::sync::atomic::Ordering::Acquire) != 0 }
+    })
+}
+
+/// Cooperative carrier: the ring holds unread entries exactly when the atomic
+/// indices differ. The advisory flag is deliberately not consulted: an
+/// enqueue that races a drain can set it before the consumer clears it, and
+/// a gate that trusted the flag would strand that wake.
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "wasm32",
+        feature = "multithreaded",
+        target_feature = "atomics"
+    ))
+))]
+fn ring_pending() -> bool {
+    // SAFETY: the head offset is a valid mailbox constant, so
+    // `mailbox_cell` returns a valid cell.
     let head_cell = unsafe { mailbox_cell(selium_abi::mailbox::HEAD_OFFSET) };
-    // SAFETY: the tail offset is a valid mailbox constant, so `mailbox_cell`
-    // returns a valid cell.
+    // SAFETY: the tail offset is a valid mailbox constant, so
+    // `mailbox_cell` returns a valid cell.
     let tail_cell = unsafe { mailbox_cell(selium_abi::mailbox::TAIL_OFFSET) };
     // SAFETY: `head_cell` points to a valid AtomicU32 within the mailbox.
     let head = unsafe { (*head_cell).load(std::sync::atomic::Ordering::Acquire) };
@@ -370,16 +491,83 @@ pub(crate) fn wake_word_value() -> u32 {
 }
 
 fn drain_mailbox_with(on_before_flag_clear: impl FnOnce()) {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    {
+        // Native test build: the carrier is selectable per scenario.
+        if mailbox_carrier_is_bitmap() {
+            drain_wake_bitmap(on_before_flag_clear);
+        } else {
+            drain_wake_ring(on_before_flag_clear);
+        }
+    }
+    #[cfg(all(
+        target_arch = "wasm32",
+        feature = "multithreaded",
+        target_feature = "atomics"
+    ))]
+    {
+        drain_wake_bitmap(on_before_flag_clear);
+    }
+    #[cfg(not(any(
+        all(test, not(target_arch = "wasm32")),
+        all(
+            target_arch = "wasm32",
+            feature = "multithreaded",
+            target_feature = "atomics"
+        )
+    )))]
+    {
+        drain_wake_ring(on_before_flag_clear);
+    }
+}
+
+/// Pooled carrier: take the wake bitmap atomically and wake every live task
+/// whose bucket was set. A wake that sets a bit before the swap is in the
+/// taken value, and one that sets it after lands in the next pass. There is
+/// no capacity to exhaust, so no wake is dropped.
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        feature = "multithreaded",
+        target_feature = "atomics"
+    )
+))]
+fn drain_wake_bitmap(on_before_flag_clear: impl FnOnce()) {
+    let mut words = [0_u32; selium_abi::mailbox::WAKE_BITS_WORDS];
+    for (index, word) in words.iter_mut().enumerate() {
+        // SAFETY: `index` is within the bitmap, so `mailbox_cell` returns
+        // a valid cell.
+        let cell = unsafe { mailbox_cell(selium_abi::mailbox::wake_bit_word(index)) };
+        // SAFETY: `cell` points to a valid AtomicU32 within the mailbox.
+        *word = unsafe { (*cell).swap(0, std::sync::atomic::Ordering::AcqRel) };
+    }
+    on_before_flag_clear();
+    crate::async_runtime::wake_bitmap_tasks(&words);
+}
+
+/// Cooperative carrier: drain the ring slot by slot, waking each named task.
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "wasm32",
+        feature = "multithreaded",
+        target_feature = "atomics"
+    ))
+))]
+fn drain_wake_ring(on_before_flag_clear: impl FnOnce()) {
     // SAFETY: The mailbox is a static mutable array. Ring access is
-    // serialised against the host by the head/tail handshake (the host is the
-    // single producer) and against the guest's workers by the executor's
-    // `mailbox_lock` (single consumer: at most one worker drains at a time).
+    // serialised against the host by the head/tail handshake (the host is
+    // the single producer) and against the guest's workers by the
+    // executor's `mailbox_lock` (single consumer: at most one worker
+    // drains at a time).
     //
-    // Correctness rests on the ring *indices*, never on the advisory flag: a
-    // host enqueue that lands after this consumer's `tail` read advances
-    // `tail` past `head`, but its flag set can be lost to the consumer's flag
-    // clear. Gating the drain (or the pending check) on the flag would strand
-    // that entry until the next unrelated wake; `head != tail` cannot.
+    // Correctness rests on the ring *indices*, never on the advisory flag:
+    // a host enqueue that lands after this consumer's `tail` read advances
+    // `tail` past `head`, but its flag set can be lost to the consumer's
+    // flag clear. Gating the drain (or the pending check) on the flag
+    // would strand that entry until the next unrelated wake; `head !=
+    // tail` cannot.
     let head_ptr = unsafe { mailbox_cell(selium_abi::mailbox::HEAD_OFFSET) };
     // SAFETY: `head_ptr` points to a valid AtomicU32 within the mailbox.
     let mut head = unsafe { (*head_ptr).load(std::sync::atomic::Ordering::Acquire) };
@@ -396,10 +584,13 @@ fn drain_mailbox_with(on_before_flag_clear: impl FnOnce()) {
     while head != tail {
         let slot = selium_abi::mailbox::RING_OFFSET
             + (head as usize % selium_abi::mailbox::CAPACITY) * selium_abi::mailbox::SLOT_SIZE;
-        // SAFETY: `slot` has been bounds-checked against the mailbox capacity.
+        // SAFETY: `slot` has been bounds-checked against the mailbox
+        // capacity.
         let slot_ptr = unsafe { mailbox_cell(slot) };
-        // SAFETY: `slot_ptr` points to a valid AtomicU32 within the mailbox.
+        // SAFETY: `slot_ptr` points to a valid AtomicU32 within the
+        // mailbox.
         let task_id = unsafe { (*slot_ptr).load(std::sync::atomic::Ordering::Relaxed) };
+        crate::async_runtime::wake_gen_waits_for_task(task_id);
         wake_task(task_id);
         head = head.wrapping_add(1);
     }
@@ -409,12 +600,82 @@ fn drain_mailbox_with(on_before_flag_clear: impl FnOnce()) {
     unsafe { (*head_ptr).store(head, std::sync::atomic::Ordering::Release) };
     on_before_flag_clear();
 
-    // Advisory only: the producer sets the flag on enqueue; clearing it here
-    // keeps it a rough "ring drained" hint. Nothing gates on it (see above).
+    // Advisory only: the producer sets the flag on enqueue; clearing it
+    // here keeps it a rough "ring drained" hint. Nothing gates on it (see
+    // above).
     // SAFETY: Same mailbox serialisation as above.
     let flag_ptr = unsafe { mailbox_cell(selium_abi::mailbox::FLAG_OFFSET) };
     // SAFETY: Same mailbox serialisation as above.
     unsafe { (*flag_ptr).store(0, std::sync::atomic::Ordering::Release) };
+}
+
+/// Test-only control of the pooled wake carrier (native test builds): puts
+/// the mailbox on the lossless wake bitmap so a regression drives the same
+/// drain, pending-check, and park path a pooled wasm guest runs.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn use_pooled_mailbox_for_test(pooled: bool) {
+    TEST_FORCE_POOLED_MAILBOX.store(pooled, std::sync::atomic::Ordering::Release);
+}
+
+/// Delivers a host→guest **task** wake exactly as the runtime's pooled
+/// `wake_process_task` does (a timer or host-queue completion whose task id
+/// the guest named): set the task's bitmap bucket, bump the shared wake
+/// word, notify one parked worker. Test-only (native): the pooled
+/// regressions play the host side of the ABI.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn deliver_host_wake_for_test(task_id: selium_abi::TaskId) {
+    // SAFETY: `wake_bit_word_offset` is a bounds-checked mailbox constant, so
+    // `mailbox_cell` returns a valid cell.
+    let cell = unsafe { mailbox_cell(selium_abi::mailbox::wake_bit_word_offset(task_id)) };
+    // SAFETY: `cell` points to a valid AtomicU32 within the mailbox.
+    unsafe {
+        (*cell).fetch_or(
+            selium_abi::mailbox::wake_bit_mask(task_id),
+            std::sync::atomic::Ordering::AcqRel,
+        );
+    }
+    bump_wake_word();
+    notify_wake_word();
+}
+
+/// Delivers a host→guest **generation** wake exactly as the runtime's pooled
+/// `wake_pooled_region` does (a peer guest or the kernel advanced a shared
+/// region): set the **region's** bitmap bucket, bump the shared wake word,
+/// notify one parked worker. No task is named — the guest resumes the
+/// waiters it holds on the region through the wakers they stored. Test-only
+/// (native): the pooled regressions play the host side of the ABI.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn deliver_host_region_wake_for_test(region_id: u64) {
+    // SAFETY: `region_wake_bit_word_offset` is a bounds-checked mailbox
+    // constant, so `mailbox_cell` returns a valid cell.
+    let cell = unsafe { mailbox_cell(selium_abi::mailbox::region_wake_bit_word_offset(region_id)) };
+    // SAFETY: `cell` points to a valid AtomicU32 within the mailbox.
+    unsafe {
+        (*cell).fetch_or(
+            selium_abi::mailbox::region_wake_bit_mask(region_id),
+            std::sync::atomic::Ordering::AcqRel,
+        );
+    }
+    bump_wake_word();
+    notify_wake_word();
+}
+
+/// Resets the shared mailbox to a fresh-process state (native test builds):
+/// every word zeroed, so a new scenario's bitmap, ring, and wake word start
+/// clean. The one-time zeroing guard is released so a later
+/// `register_mailbox` re-zeroes idempotently.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn reset_mailbox_for_test() {
+    let base = mailbox_base().cast::<u32>();
+    for index in 0..MAILBOX_WORDS {
+        // SAFETY: `index < MAILBOX_WORDS`, so the offset stays within the
+        // mailbox allocation.
+        let slot = unsafe { base.add(index) };
+        // SAFETY: `slot` is a valid, 4-byte-aligned `*mut u32` within the
+        // mailbox; writing zero initialises the cell.
+        unsafe { slot.write(0) };
+    }
+    MAILBOX_ZEROED.store(false, std::sync::atomic::Ordering::Release);
 }
 
 fn mailbox_base() -> *mut u8 {
@@ -478,6 +739,14 @@ fn native_create(request_ptr: *const u8, request_len: usize) -> u64 {
 /// indices differ. The advisory flag is deliberately not consulted: an
 /// enqueue that races a drain can set it before the consumer clears it, and a
 /// gate that trusted the flag would strand that wake.
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "wasm32",
+        feature = "multithreaded",
+        target_feature = "atomics"
+    ))
+))]
 fn ring_has_pending(head: u32, tail: u32) -> bool {
     head != tail
 }
@@ -522,6 +791,11 @@ mod tests {
         reason = "test reset uses the same statically bounded mailbox cells as the production drain"
     )]
     fn an_actual_enqueue_during_drain_survives_the_flag_clear() {
+        // The mailbox and its carrier flag are process-global: a pooled
+        // scenario running in another test module may have flipped the
+        // carrier, which would make this ring assertion observe the bitmap
+        // instead. Hold the mailbox test lock for the duration.
+        let _guard = super::lock_mailbox_for_test();
         register_mailbox();
         for offset in [
             selium_abi::mailbox::HEAD_OFFSET,

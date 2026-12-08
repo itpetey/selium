@@ -43,15 +43,13 @@
 //! `QUIC_LISTEN_ADDR`), so only one instance of this test may run at a
 //! time.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 use selium_abi::{Capability, CapabilityGrant, ResourceClass, ResourceSelector};
 use selium_client::ConnectOptions;
-use selium_runtime::{Runtime, RuntimeConfig, SystemGuestDescriptor};
-use selium_service::FlatMsg;
+use selium_runtime::{
+    ReadinessMilestoneDeclaration, ReadinessTrigger, Runtime, RuntimeConfig, SystemGuestDescriptor,
+};
 
 mod common;
 mod spine_common;
@@ -151,6 +149,10 @@ fn connector_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "listener-bound",
+            ReadinessTrigger::ListenerBound,
+        )],
         handlers: vec!["sel-quic".to_string()],
     }
 }
@@ -190,6 +192,10 @@ fn demo_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         // dependency, not an ordering accident.
         tenant: None,
         discovery_service: false,
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "route-ready",
+            ReadinessTrigger::RouteReady,
+        )],
         handlers: Vec::new(),
     }
 }
@@ -232,30 +238,16 @@ fn discovery_descriptor(module_bytes: Vec<u8>) -> SystemGuestDescriptor {
         ],
         tenant: None,
         discovery_service: true,
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "listener-bound",
+            ReadinessTrigger::ListenerBound,
+        )],
         handlers: Vec::new(),
     }
 }
 
 fn discovery_wasm() -> Vec<u8> {
     read_wasm("selium-discovery", "selium_discovery.wasm")
-}
-
-/// Drains a guest's log channel and decodes each frame as a `LogRecord`.
-///
-/// A dead process has no channel (its teardown reclaimed it): report nothing
-/// rather than panicking, so this stays usable from the failure diagnostics.
-fn drain_logs(runtime: &Runtime, process_id: u64) -> Vec<String> {
-    let Ok(frames) = runtime.kernel().processes().drain_log_channel(process_id) else {
-        return Vec::new();
-    };
-    frames
-        .iter()
-        .map(|frame| {
-            selium_service::log::LogRecord::decode(frame)
-                .expect("decode log record")
-                .message
-        })
-        .collect()
 }
 
 /// Opens one bidirectional stream, writes `payload`, finishes (client FIN),
@@ -307,6 +299,7 @@ async fn echo_round_trip(connection: &quinn::Connection, payload: Vec<u8>) -> Ve
     reason = "the warm-up and payload round-trips intentionally run inline for deterministic join semantics"
 )]
 async fn external_quinn_client_echoes_through_wasm_connector_guest() {
+    spine_common::init_wake_timeline();
     let _port = spine_common::SpinePortGuard::acquire();
     let state = spine_common::StateRoot::new("quic-spine");
     let runtime = spine_common::runtime_in_state_root(&state);
@@ -324,6 +317,12 @@ async fn external_quinn_client_echoes_through_wasm_connector_guest() {
             state_dir: state.config_dir(),
         })
         .expect("bootstrap discovery, connector and demo guests");
+    // The connector is a system guest and must be pooled; `quic-demo` is a
+    // fixture built on the plain cooperative recipe like any non-system
+    // guest, so it is deliberately not asserted here.
+    for system_guest in ["discovery", "store", "quic-connector"] {
+        spine_common::assert_pooled(&runtime, &report, system_guest);
+    }
 
     let find = |name: &str| {
         report
@@ -337,55 +336,41 @@ async fn external_quinn_client_echoes_through_wasm_connector_guest() {
     let connector = find("quic-connector");
     let demo = find("quic-demo");
 
-    // Wait for both sides of the route before connecting: the connector's
-    // UDP listener and the demo's discovery registration.
-    let _ = wait_for_logs(
-        &runtime,
-        connector,
-        &[("quic-connector: listening on", 1)],
-        OBSERVATION_BOUND,
-    );
-    let bound = format!("quic-demo: bound {SERVER_NAME}");
-    let _ = wait_for_logs(&runtime, demo, &[(&bound, 1)], OBSERVATION_BOUND);
+    // Bootstrap returns only after the system guests' startup milestones
+    // fired (discovery's listener and the connector's UDP listener), so only
+    // the demo's served route is still awaited: `quic-demo` is a fixture with
+    // no startup declaration. The bound is only a liveness backstop.
+    for (service, milestone) in [
+        ("discovery", "listener-bound"),
+        ("quic-connector", "listener-bound"),
+    ] {
+        assert!(
+            runtime
+                .readiness_milestones()
+                .iter()
+                .any(|reached| reached.service == service && reached.milestone == milestone),
+            "bootstrap must return only after {service}/{milestone} fired"
+        );
+    }
+    runtime
+        .await_readiness_milestone("quic-demo", "route-ready", OBSERVATION_BOUND)
+        .unwrap_or_else(|error| panic!("{error}"));
 
     // A native `selium-client` SDK connection. The future is created here and
-    // awaited below (after the diagnostic collector starts) so handshake logs
-    // are still captured.
+    // awaited below; the kernel's durable log mirror keeps both sides'
+    // handshake records, so no diagnostic collector thread is needed.
     let connecting = selium_client::connect(
         CONNECTOR_ADDR.parse().expect("connector address"),
         client_options(),
     );
-
-    // Diagnostic collector: drains guest logs on a side thread so the
-    // failure path never touches kernel locks (which can be held by a guest
-    // executing inline on a poller thread).
-    let collected: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let stop_collector = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let collector = {
-        let runtime = runtime.clone();
-        let collected = collected.clone();
-        let stop = stop_collector.clone();
-        std::thread::spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(250));
-                for process_id in [connector, demo] {
-                    for message in drain_logs(&runtime, process_id) {
-                        collected
-                            .lock()
-                            .expect("collector lock")
-                            .push(format!("pid {process_id}: {message}"));
-                    }
-                }
-            }
-        })
-    };
 
     // TLS 1.3 handshake against the wasm connector's quinn endpoint (the
     // production shm `AsyncUdpSocket` + guest `Runtime` adapters).
     let client = match tokio::time::timeout(HANDSHAKE_BOUND, connecting).await {
         Ok(result) => result.expect("client connection"),
         Err(_elapsed) => {
-            let mut snapshot = collected.lock().expect("collector lock").clone();
+            let mut snapshot = common::observe_logs(&runtime, connector);
+            snapshot.extend(common::observe_logs(&runtime, demo));
             snapshot.sort();
             panic!("handshake timed out; recent guest logs: {snapshot:#?}");
         }
@@ -420,14 +405,10 @@ async fn external_quinn_client_echoes_through_wasm_connector_guest() {
     {
         Ok(result) => result,
         Err(_elapsed) => {
-            let mut snapshot = collected.lock().expect("collector lock").clone();
+            let mut snapshot = common::observe_logs(&runtime, connector);
+            snapshot.extend(common::observe_logs(&runtime, demo));
             snapshot.sort();
-            panic!(
-                "echo round-trips timed out; collected guest logs: {snapshot:#?}; \
-                 fresh demo logs: {:#?}; fresh connector logs: {:#?}",
-                drain_logs(&runtime, demo),
-                drain_logs(&runtime, connector),
-            );
+            panic!("echo round-trips timed out; recent guest logs: {snapshot:#?}");
         }
     };
 
@@ -435,8 +416,8 @@ async fn external_quinn_client_echoes_through_wasm_connector_guest() {
         echo_a.len(),
         payload_a.len(),
         "stream A echo length must match payload; demo logs: {:#?}; connector logs: {:#?}",
-        drain_logs(&runtime, demo),
-        drain_logs(&runtime, connector),
+        common::observe_logs(&runtime, demo),
+        common::observe_logs(&runtime, connector),
     );
     assert_eq!(
         echo_a, payload_a,
@@ -446,7 +427,7 @@ async fn external_quinn_client_echoes_through_wasm_connector_guest() {
         echo_b.len(),
         payload_b.len(),
         "stream B echo length must match payload; demo logs: {:#?}",
-        drain_logs(&runtime, demo)
+        common::observe_logs(&runtime, demo)
     );
     assert_eq!(
         echo_b, payload_b,
@@ -455,21 +436,11 @@ async fn external_quinn_client_echoes_through_wasm_connector_guest() {
 
     // Guest-side assertions: one accepted stream per QUIC stream the client
     // opened (warm-up round trips included) and one full-size echo per
-    // payload stream, and no error logged anywhere in the relay path. Combine
-    // the collector's records with a final drain so the counts cover the whole
-    // connection without racing a second collector.
-    stop_collector.store(true, std::sync::atomic::Ordering::Relaxed);
-    collector.join().expect("collector thread");
+    // payload stream, and no error logged anywhere in the relay path. The
+    // durable mirror holds the whole connection's records, so no collector
+    // thread or second drain is needed for exact counts.
     let echo_needle = format!("echoed {PAYLOAD_LEN} bytes");
-    let demo_prefix = format!("pid {demo}:");
-    let mut demo_logs: Vec<String> = collected
-        .lock()
-        .expect("collector lock")
-        .iter()
-        .filter(|message| message.starts_with(&demo_prefix))
-        .cloned()
-        .collect();
-    demo_logs.extend(drain_logs(&runtime, demo));
+    let demo_logs = common::observe_logs(&runtime, demo);
     assert_eq!(
         demo_logs
             .iter()
@@ -487,22 +458,14 @@ async fn external_quinn_client_echoes_through_wasm_connector_guest() {
         "one full-size echo per payload stream: {demo_logs:?}"
     );
 
-    let connector_prefix = format!("pid {connector}:");
-    let mut connector_logs: Vec<String> = collected
-        .lock()
-        .expect("collector lock")
-        .iter()
-        .filter(|message| message.starts_with(&connector_prefix))
-        .cloned()
-        .collect();
-    connector_logs.extend(drain_logs(&runtime, connector));
+    let connector_logs = common::observe_logs(&runtime, connector);
     assert!(
         !connector_logs
             .iter()
             .any(|message| message.contains("failed")),
         "quic-connector guest logged an error: {connector_logs:?}"
     );
-    let discovery_logs = drain_logs(&runtime, discovery);
+    let discovery_logs = common::observe_logs(&runtime, discovery);
     assert!(
         !discovery_logs
             .iter()
@@ -546,41 +509,4 @@ fn seed_tls_blob_store(runtime: &Runtime) {
     let key_id = spine_common::seed_blob(runtime, "tls-certs", KEY_PEM);
     spine_common::seed_manifest(runtime, "tls-certs", "cert-pem", &cert_id);
     spine_common::seed_manifest(runtime, "tls-certs", "key-pem", &key_id);
-}
-
-/// Polls a guest's log channel until every `(needle, count)` pair is
-/// satisfied — each needle appears in the drained messages at least `count`
-/// times — then returns every drained message so callers can assert exact
-/// counts without a second drain racing further guest output.
-#[expect(clippy::panic, reason = "test helper")]
-fn wait_for_logs(
-    runtime: &Runtime,
-    process_id: u64,
-    needles: &[(&str, usize)],
-    timeout: Duration,
-) -> Vec<String> {
-    let mut seen: Vec<String> = Vec::new();
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        seen.extend(drain_logs(runtime, process_id));
-        if needles.iter().all(|(needle, count)| {
-            seen.iter()
-                .filter(|message| message.contains(needle))
-                .count()
-                >= *count
-        }) {
-            return seen;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    panic!(
-        "timed out waiting for {needles:?} in guest log; got {seen:?}; activity: {:#?}",
-        runtime
-            .kernel()
-            .processes()
-            .read_activity_from(0)
-            .iter()
-            .map(|event| (event.process_id, event.message.clone()))
-            .collect::<Vec<_>>()
-    );
 }

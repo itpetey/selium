@@ -941,12 +941,14 @@ async fn discovery_main(feed_region_id: u64, listener_shared_id: u64) -> anyhow:
 
     // Publish the RPC listener itself. Replacement clients learn the new queue
     // from this route rather than retaining the bootstrap handle forever.
+    selium_guest::info!("discovery: declaring listener attachable");
     selium_guest::declare_attachable_by_resolution(
         ResourceClass::HostQueue,
         listener_shared_id,
         AttachDeclarationScope::Any,
     )
     .with_context(|| "failed to declare the discovery listener attachable")?;
+    selium_guest::info!("discovery: listener attachable declared");
     {
         let mut store = store
             .lock()
@@ -959,10 +961,12 @@ async fn discovery_main(feed_region_id: u64, listener_shared_id: u64) -> anyhow:
         )
         .map_err(|error| anyhow::anyhow!(error))?;
     }
+    selium_guest::info!("discovery: routes published");
 
     // The route-change table: consumers watch it to converge on providers.
     let (route_region, route_table) =
         create_route_table().with_context(|| "failed to create discovery route table")?;
+    selium_guest::info!(route_region, "discovery: route table created");
     let route_table = Arc::new(route_table);
     {
         let process_id = selium_guest::process_id();

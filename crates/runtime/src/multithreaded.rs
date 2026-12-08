@@ -16,7 +16,10 @@
 //! stop signal (ABI stop word plus wake-word notify), the worker count, the
 //! completion policy (log drainage and reaping), and the activity events.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use parking_lot::Mutex;
 use tracing::debug;
@@ -43,7 +46,93 @@ use crate::{
 /// How long teardown waits for a stopped worker pool to join before deciding
 /// it is wedged and reclaiming the process without joining (see
 /// [`MultithreadedGuest::stop_and_join`]).
+///
+/// The nominal budget is enough for a worker that is actually scheduled. When
+/// the host is observed to be under scheduling delay the extended budget is
+/// used instead, so a starved-but-joining worker is recorded as a clean stop;
+/// only a worker that never observes the stop inside the full extended budget
+/// is a wedge.
 const STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+/// Extended stop budget used when the host shows scheduling delay. `pub(crate)`
+/// so the runtime's wedged-shutdown test can bound itself by the worst-case
+/// selected budget instead of a hardcoded literal.
+pub(crate) const STOP_BUDGET_UNDER_LOAD: std::time::Duration = std::time::Duration::from_secs(30);
+/// Scheduling delay (overrun of a 1 ms sleep) above which the host is treated
+/// as loaded for stop-budget selection.
+const SCHEDULING_DELAY_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Returns the stop budget to use for an observed scheduling delay.
+fn stop_budget_for_delay(delay: Duration) -> Duration {
+    if delay >= SCHEDULING_DELAY_THRESHOLD {
+        STOP_BUDGET_UNDER_LOAD
+    } else {
+        STOP_BUDGET
+    }
+}
+
+/// Measures this host's scheduling delay as the overrun of a 1 ms sleep.
+fn observed_scheduling_delay() -> Duration {
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_millis(1));
+    start.elapsed().saturating_sub(Duration::from_millis(1))
+}
+
+/// The default worker count: the environment's schedulable CPU allowance.
+///
+/// A Linux cgroup CPU quota bounds what a container may schedule even when the
+/// host has many cores, so the quota (when present) caps the default. A floor
+/// of one worker keeps a pool functional on a sub-CPU allowance.
+pub(crate) fn default_worker_count() -> usize {
+    let parallelism = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    match cgroup_cpu_quota() {
+        Some((quota, period)) => worker_count_from_quota(quota, period, parallelism),
+        None => parallelism,
+    }
+}
+
+/// Applies a cgroup `quota / period` CPU allowance to a parallelism ceiling.
+fn worker_count_from_quota(quota: u64, period: u64, parallelism: usize) -> usize {
+    if period == 0 {
+        return 1;
+    }
+    let allowed = (quota / period).max(1);
+    allowed.min(parallelism.max(1) as u64) as usize
+}
+
+/// Reads a Linux cgroup CPU quota/period pair, if one is set.
+///
+/// Supports cgroup v2 (`cpu.max`) and v1 (`cpu.cfs_quota_us` +
+/// `cpu.cfs_period_us`). `max`/`-1` means "no quota". Non-Linux hosts have
+/// neither file, so this returns `None` and the host's parallelism is used.
+fn cgroup_cpu_quota() -> Option<(u64, u64)> {
+    if let Ok(contents) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max") {
+        let mut fields = contents.split_whitespace();
+        let quota = fields.next()?;
+        let period = fields.next()?.parse::<u64>().ok()?;
+        if quota == "max" {
+            return None;
+        }
+        let quota = quota.parse::<u64>().ok()?;
+        return (period > 0).then_some((quota, period));
+    }
+
+    let quota = std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+        .ok()?
+        .trim()
+        .parse::<i64>()
+        .ok()?;
+    let period = std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    if quota <= 0 || period == 0 {
+        return None;
+    }
+    Some((u64::try_from(quota).ok()?, period))
+}
 
 /// A multithreaded guest: one AOT instance shared by a pool of worker threads.
 pub(crate) struct MultithreadedGuest {
@@ -167,13 +256,20 @@ impl MultithreadedGuest {
         let stop = Arc::new(SeliumStopSignal {
             runtime: runtime.clone(),
             process_id,
+            worker_count: count,
         });
         let mut pool = WorkerPool::new(
             Arc::clone(&self.instance),
             self.worker_func,
             WorkerPoolConfig {
                 worker_count: count,
-                stop_budget: STOP_BUDGET,
+                // Limitation: the budget is selected once, here, from a
+                // scheduling-delay sample observed at provisioning — not at
+                // stop delivery — so load arising between spawn and stop is
+                // invisible to the starved-stop extension. Extending the
+                // budget for stop-time load would require handing the engine a
+                // budget at stop time rather than fixing it in the pool config.
+                stop_budget: stop_budget_for_delay(observed_scheduling_delay()),
             },
             stop,
             |worker_id| vec![WasmValue::I32(worker_id as i32)],
@@ -215,6 +311,19 @@ impl MultithreadedGuest {
                     ),
                 });
         }
+    }
+}
+
+impl Runtime {
+    /// Test/integration hook: the longest a pool stop can legitimately take
+    /// on this host — the stop budget a pool selected at provisioning, at its
+    /// extended value (a pool provisioned under scheduling delay is allowed
+    /// the extended budget to join cleanly). A liveness bound on a stop in a
+    /// test is expressed relative to this, not to a nominal-load literal, so
+    /// a starved-but-clean stop under load is not misreported as a wedge.
+    #[doc(hidden)]
+    pub fn pool_stop_budget_ceiling(&self) -> Duration {
+        STOP_BUDGET_UNDER_LOAD
     }
 }
 
@@ -267,16 +376,17 @@ fn describe_fault(fault: &WorkerFault) -> String {
 }
 
 /// Selium's stop policy for an engine worker pool: set the ABI stop word and
-/// notify the guest wake word.
+/// notify the guest wake word once per worker.
 struct SeliumStopSignal {
     runtime: WeakRuntime,
     process_id: selium_abi::ProcessId,
+    worker_count: usize,
 }
 
 impl StopSignal for SeliumStopSignal {
     fn signal(&self) {
         if let Some(runtime) = self.runtime.upgrade() {
-            signal_stop(&runtime, self.process_id);
+            signal_stop(&runtime, self.process_id, self.worker_count);
         }
     }
 }
@@ -308,25 +418,35 @@ fn resolve_aot_entrypoint_arguments(
 /// without joining. Used when a pool cannot be fully provisioned: the workers
 /// already started observe the stop and exit instead of parking forever on an
 /// instance whose monitor will never join them.
-fn signal_stop(runtime: &Runtime, process_id: selium_abi::ProcessId) {
+fn signal_stop(runtime: &Runtime, process_id: selium_abi::ProcessId, worker_count: usize) {
     if let Some(mailbox) = runtime.mailbox(process_id) {
-        signal_stop_once(&mailbox, process_id);
+        signal_stop_once(&mailbox, process_id, worker_count);
     }
 }
 
 /// Delivers one stop signal to `mailbox`: sets the ABI stop word and notifies
-/// a parked worker. Mailbox errors are logged rather than discarded — wake
-/// delivery is best-effort, but a failure during isolation or teardown must
-/// not pass unnoticed.
-fn signal_stop_once(mailbox: &GuestMailbox, process_id: selium_abi::ProcessId) {
-    // `set_stop` also bumps the shared wake word, so a parked worker's
-    // `wait32` returns on the value mismatch and it re-checks the stop word;
-    // the notify covers a worker parked at the moment of the bump.
+/// the pool. Mailbox errors are logged rather than discarded — wake delivery
+/// is best-effort, but a failure during isolation or teardown must not pass
+/// unnoticed.
+///
+/// `set_stop` bumps the shared wake word, which covers a worker that has not
+/// yet parked (its `wait32` returns on the value mismatch), but a wake-word
+/// bump does not release an already-parked waiter: `memory.atomic.notify` is
+/// the release. Each notify wakes exactly one waiter, so the signal notifies
+/// once per worker — a single notify would leave the rest to the park timeout
+/// even though the stop word is already set.
+fn signal_stop_once(
+    mailbox: &GuestMailbox,
+    process_id: selium_abi::ProcessId,
+    worker_count: usize,
+) {
     if let Err(error) = mailbox.set_stop() {
         debug!(process_id, error = %error, "failed to set guest stop word");
     }
-    if let Err(error) = mailbox.notify_wake_word(1) {
-        debug!(process_id, error = %error, "failed to notify guest wake word");
+    for _ in 0..worker_count.max(1) {
+        if let Err(error) = mailbox.notify_wake_word(1) {
+            debug!(process_id, error = %error, "failed to notify guest wake word");
+        }
     }
 }
 
@@ -351,4 +471,61 @@ fn write_aot_entrypoint_bytes(instance: &AotInstance, bytes: &[u8]) -> Result<u6
             .map_err(map_wasm_error)?;
     }
     Ok(old_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // scenario: guest-worker-pool/dedicated-os-worker-threads/pool-size-honours-a-cpu-quota
+    // scenario: guest-worker-pool/dedicated-os-worker-threads/pool-size-respects-the-core-bound
+    #[test]
+    fn worker_count_honours_a_cpu_quota() {
+        assert_eq!(
+            worker_count_from_quota(150_000, 100_000, 32),
+            1,
+            "a 1.5-CPU quota must not provision two workers"
+        );
+        assert_eq!(worker_count_from_quota(400_000, 100_000, 8), 4);
+        assert_eq!(
+            worker_count_from_quota(800_000, 100_000, 4),
+            4,
+            "the pool never exceeds the host's parallelism"
+        );
+        assert_eq!(
+            worker_count_from_quota(50_000, 100_000, 32),
+            1,
+            "a sub-CPU quota still needs one worker to run the guest"
+        );
+    }
+
+    // scenario: guest-worker-pool/dedicated-os-worker-threads/pool-size-honours-a-cpu-quota
+    #[test]
+    fn live_cpu_allowance_is_respected() {
+        let allowance = default_worker_count();
+        println!("default worker count: {allowance}");
+        if let Some((quota, period)) = cgroup_cpu_quota() {
+            let cap = (quota / period).max(1) as usize;
+            println!("cgroup quota: {quota}/{period} => at most {cap}");
+            assert!(
+                allowance <= cap,
+                "default worker count {allowance} exceeds the cgroup allowance {cap}"
+            );
+        }
+    }
+
+    // scenario: guest-worker-pool/starved-stops-are-not-wedges/starved-but-joined-pool-reports-a-clean-stop
+    #[test]
+    fn stop_budget_extends_under_scheduling_delay() {
+        assert_eq!(
+            stop_budget_for_delay(Duration::from_millis(1)),
+            STOP_BUDGET,
+            "an unloaded host uses the nominal budget"
+        );
+        assert_eq!(
+            stop_budget_for_delay(Duration::from_millis(100)),
+            STOP_BUDGET_UNDER_LOAD,
+            "a loaded host extends the budget so a starved join is not a wedge"
+        );
+    }
 }

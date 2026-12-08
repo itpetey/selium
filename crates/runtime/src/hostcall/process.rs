@@ -55,6 +55,7 @@ impl Runtime {
             grants,
             tenant,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         };
         let child = match self.spawn_system_guest(descriptor) {

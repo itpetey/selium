@@ -66,6 +66,10 @@ impl RouteWatch {
         {
             self.version = record.version;
             match record.value {
+                // A row that carries the target the watch already holds is
+                // the route's publication catching up with an authoritative
+                // seed (the registry leads the table), not a replacement.
+                Some(target) if self.current.as_ref() == Some(&target) => {}
                 Some(target) => {
                     let event = if self.current.is_some() {
                         RouteEvent::Replaced(target.clone())
@@ -194,6 +198,33 @@ mod tests {
             Some(RouteEvent::Revoked)
         ));
         assert!(watch.try_next().expect("idle").is_none());
+    }
+
+    /// The registry leads the table: a watch seeded from a resolved route
+    /// holds the target before its row is published. That publication is the
+    /// table catching up, not a replacement — reporting it as one made every
+    /// consumer re-attach to the resource it already held.
+    #[test]
+    fn a_row_publishing_the_seeded_target_is_not_a_replacement() {
+        let (table, view) = table_and_view();
+        let uri = "sel://acme/region/9".to_string();
+        let mut watch = RouteWatch::new(uri.clone(), Some(target(9)), 0, view);
+        assert!(matches!(
+            watch.try_next().expect("seed"),
+            Some(RouteEvent::Appeared(_))
+        ));
+
+        table.set(uri.clone(), target(9)).expect("publish the row");
+        assert!(
+            watch.try_next().expect("catch-up").is_none(),
+            "the row's publication must not be reported as a replacement"
+        );
+
+        table.set(uri.clone(), target(10)).expect("replace");
+        assert!(matches!(
+            watch.try_next().expect("replace"),
+            Some(RouteEvent::Replaced(target)) if target.resource_id == 10
+        ));
     }
 
     // scenario: guest-context/context-route-watch/guest-watches-a-route-and-converges

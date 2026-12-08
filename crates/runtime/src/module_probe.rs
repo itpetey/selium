@@ -62,11 +62,17 @@ impl ModuleProbe {
         self.shared_memory && self.atomic_notify
     }
 
-    /// True when the module declares the multithreaded worker entry export,
-    /// so the runtime provisions a dedicated worker pool for it. Absence
-    /// selects the cooperative single-worker reactor.
+    /// True when the module is a valid pooled guest: it exports the worker
+    /// entry **and** carries the atomics shape the pool's wake path needs
+    /// (shared memory and the `memory.atomic.notify` opcode).
+    ///
+    /// A module that exports the worker entry without that shape is rejected
+    /// at spawn rather than run cooperatively: its build selected the pooled
+    /// reactor, whose parking path would degrade to a spin without genuine
+    /// atomics, so a fallback would pair a pooled guest with the cooperative
+    /// mailbox carrier.
     pub fn multithreaded(&self) -> bool {
-        self.worker_entry
+        self.worker_entry && self.fast_path_capable()
     }
 }
 
@@ -233,9 +239,28 @@ mod tests {
         let module = format!("(module (memory 1) (func (export \"{WORKER_ENTRY_EXPORT}\")))");
         let probe = probe_wat(&module);
         assert!(probe.worker_entry);
+        assert!(
+            !probe.multithreaded(),
+            "the worker entry alone is not a pooled module: the atomics shape is required"
+        );
+    }
+
+    #[test]
+    fn worker_entry_with_the_atomics_shape_is_pooled() {
+        let module = format!(
+            r#"(module
+                (memory 1 2 shared)
+                (func (export "notify") (param i32) (result i32)
+                    (memory.atomic.notify (local.get 0) (i32.const 1)))
+                (func (export "{WORKER_ENTRY_EXPORT}")))"#
+        );
+        let probe = probe_wat(&module);
+        assert!(probe.worker_entry);
+        assert!(probe.fast_path_capable());
         assert!(probe.multithreaded());
     }
 
+    // scenario: guest-worker-pool/cooperative-reactor-is-the-compatibility-path/guest-without-the-worker-entry-stays-cooperative
     #[test]
     fn guest_without_worker_entry_falls_back_to_cooperative() {
         let probe = probe_wat("(module (memory 1) (func (export \"__selium_guest_poll\")))");
@@ -248,5 +273,57 @@ mod tests {
         let probe =
             probe_wat("(module (memory 1) (func (export \"__selium_guest_worker_extra\")))");
         assert!(!probe.worker_entry);
+    }
+
+    /// Every shipped system-guest artifact must be a pooled module: it exports
+    /// the worker entry the runtime probes, declares the shared memory the
+    /// atomics require, and contains the atomic notify its wake path emits.
+    ///
+    /// The artifacts are exactly the release builds `scripts/build-all.sh`
+    /// produces; the test harness builds the same recipe.
+    #[test]
+    #[ignore = "requires the pooled system-guest artifacts from scripts/build-all.sh"]
+    fn every_system_guest_artifact_is_a_pooled_module() {
+        for artifact in [
+            "selium_accountant.wasm",
+            "selium_bridge.wasm",
+            "selium_bridge_channel.wasm",
+            "selium_connector_dns.wasm",
+            "selium_connector_http.wasm",
+            "selium_connector_quic.wasm",
+            "selium_control_plane.wasm",
+            "selium_discovery.wasm",
+            "selium_http_demo.wasm",
+            "selium_identity.wasm",
+            "selium_store.wasm",
+        ] {
+            let path = artifact_dir().join(artifact);
+            let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+                panic!(
+                    "read pooled system-guest artifact {}: {error}",
+                    path.display()
+                )
+            });
+            let facts = probe(&bytes);
+            assert!(
+                facts.worker_entry,
+                "{artifact} must export {WORKER_ENTRY_EXPORT}"
+            );
+            assert!(facts.shared_memory, "{artifact} must declare shared memory");
+            assert!(
+                facts.atomic_notify,
+                "{artifact} must contain memory.atomic.notify"
+            );
+            assert!(facts.multithreaded());
+        }
+    }
+
+    fn artifact_dir() -> std::path::PathBuf {
+        let root = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")
+            });
+        root.join("wasm32-unknown-unknown").join("release")
     }
 }

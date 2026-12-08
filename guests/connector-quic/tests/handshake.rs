@@ -19,11 +19,10 @@ use std::{
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
-use parking_lot::Mutex;
 use quinn::{
     ClientConfig, ServerConfig,
     udp::{RecvMeta, Transmit},
@@ -84,7 +83,10 @@ impl quinn::AsyncUdpSocket for TokioUdpSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let mut guard = self.buf.lock();
+        let mut guard = self
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let buf = &mut *guard;
         buf.resize(65536, 0);
         let mut read_buf = tokio::io::ReadBuf::new(buf);

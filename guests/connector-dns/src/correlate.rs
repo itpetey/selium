@@ -6,9 +6,11 @@
 //! delivered to exactly the requester that issued them. Unknown transaction
 //! ids are dropped: a reply nobody asked for is cross-talk, not an answer.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
-use parking_lot::Mutex;
 use selium_proto_dns::{DnsOutcome, DnsResponse, wire::ParsedResponse};
 use tokio::sync::mpsc;
 
@@ -44,7 +46,10 @@ impl InFlight {
     /// share one upstream socket), so a reply can never be matched to the
     /// wrong requester.
     pub fn register(&self, reply: mpsc::Sender<DnsResponse>) -> u16 {
-        let mut state = self.inner.lock();
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let txid = loop {
             let candidate = state.next_txid;
             state.next_txid = candidate.wrapping_add(1).max(1);
@@ -59,12 +64,20 @@ impl InFlight {
     /// Takes the reply channel for a transaction id, if it is still in
     /// flight. Returns `None` for unknown ids — the caller drops the reply.
     pub fn take(&self, txid: u16) -> Option<mpsc::Sender<DnsResponse>> {
-        self.inner.lock().pending.remove(&txid)
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
+            .remove(&txid)
     }
 
     /// Number of currently in-flight queries.
     pub fn len(&self) -> usize {
-        self.inner.lock().pending.len()
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
+            .len()
     }
 
     /// Returns whether the in-flight map is empty.

@@ -114,6 +114,7 @@ fn spawn_with_grants(
             grants,
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn net test guest")
@@ -278,6 +279,7 @@ fn uri_prefix_without_network_class_rejected_at_spawn() {
         )],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     });
 

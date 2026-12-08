@@ -58,6 +58,14 @@ fn accounting_descriptor(
         grants,
         tenant: None,
         discovery_service: false,
+        // Both accounting entrypoints serve a resource before they do
+        // anything else (the narrowing table, the bucket topic), which is
+        // the host-visible step a ledger that fails to replay never reaches:
+        // an accountant that exits before it fails bootstrap by name.
+        readiness_milestones: vec![selium_runtime::ReadinessMilestoneDeclaration::startup(
+            "route-ready",
+            selium_runtime::ReadinessTrigger::RouteReady,
+        )],
         handlers: Vec::new(),
     }
 }
@@ -150,6 +158,7 @@ async fn platform_state_survives_a_power_cycle() {
             state_dir: state.config_dir(),
         })
         .unwrap_or_else(|error| panic!("first lifetime bootstrap: {error}"));
+    spine_common::assert_system_guests_pooled(&runtime, &report);
 
     let find = |name: &str| {
         report
@@ -262,6 +271,9 @@ async fn second_lifetime_asserts_survival() {
             state_dir: state.config_dir(),
         })
         .unwrap_or_else(|error| panic!("second lifetime bootstrap: {error}"));
+    // The second lifetime also boots the `identity-onboard` operator fixture,
+    // which stays on the cooperative reactor; the platform guests are pooled.
+    spine_common::assert_system_guests_pooled(&runtime, &report);
 
     let find = |name: &str| {
         report

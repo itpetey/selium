@@ -74,6 +74,7 @@ mod spine_common;
 // scenario: control-plane/capability-enforced-access/privileged-client-reaches-the-control-surface
 // scenario: control-plane/requestor-tenant-derivation/external-client-scoped-through-its-bridge-channel
 // scenario: quic-connector/identity-published-trust-anchors-and-runtime-refresh/live-connections-survive-revocation-until-re-auth
+// scenario: verification-gate/spine-convergence-waits-are-event-driven/identity-spine-awaits-readiness-milestones
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the identity, discovery, connector, bridge and control-plane guests built for wasm32-unknown-unknown"]
 async fn identity_spine_onboards_and_reaches_the_control_plane() {
@@ -149,6 +150,7 @@ async fn identity_spine_onboards_and_reaches_the_control_plane() {
             }
             panic!("bootstrap identity spine: {error}; state: {logs:#?}")
         });
+    spine_common::assert_system_guests_pooled(&runtime, &report);
 
     let find = |name: &str| {
         report
@@ -162,6 +164,39 @@ async fn identity_spine_onboards_and_reaches_the_control_plane() {
     let connector = find("quic-connector");
     let bridge = find("bridge-server");
     let control_plane = find("control-plane");
+
+    // Bootstrap returns only after every declared startup milestone fired
+    // (discovery's listener, the connector's listener, the bridge's and the
+    // control plane's served routes), so those need no wait here. The one
+    // milestone still pending is the identity CA: the onboarding operator
+    // (the descriptor with no readiness declarations — the assertion below
+    // verifies it synthesises no milestone) issues it after bootstrap. It is
+    // one state change after it is triggered, so it uses the shared
+    // observation bound — a liveness backstop, not the primary wait.
+    for (service, milestone) in [
+        ("discovery", "listener-bound"),
+        ("quic-connector", "listener-bound"),
+        ("bridge-server", "route-ready"),
+        ("control-plane", "route-ready"),
+    ] {
+        assert!(
+            runtime
+                .readiness_milestones()
+                .iter()
+                .any(|reached| reached.service == service && reached.milestone == milestone),
+            "bootstrap must return only after {service}/{milestone} fired"
+        );
+    }
+    runtime
+        .await_readiness_milestone("identity", "ca-issued", OBSERVATION_BOUND)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        runtime
+            .readiness_milestones()
+            .iter()
+            .all(|milestone| milestone.service != "identity-onboard"),
+        "a descriptor without readiness declarations must not produce a milestone"
+    );
 
     // Identity and the onboarding operator reported ready (bootstrap gates on
     // it), so the tenant CA is minted, the leaf issued, and grants recorded.
@@ -303,29 +338,11 @@ async fn identity_spine_onboards_and_reaches_the_control_plane() {
         })
     };
 
-    // The CLI is the first external client: one process, one connection, one
-    // request. The bridge and control plane converge asynchronously (the
-    // suite's other clients wait through `wait_for_logs`); the CLI itself is
-    // synchronous by design, so the harness waits for convergence by retrying
-    // only connection-level failures.
-    // Connection-level failures are convergence, not a typed CLI result. Retry
-    // those within the same bounded window the other external clients use; a
-    // typed response (including not-found) is returned immediately.
-    let invoke_ready = |arguments: &[&str]| {
-        let mut attempts = 0;
-        loop {
-            let output = invoke(arguments);
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            let not_ready = stderr.contains("connection lost") || stderr.contains("timed out");
-            if not_ready && attempts < 8 {
-                attempts += 1;
-                tokio::task::block_in_place(|| std::thread::sleep(Duration::from_secs(5)));
-                continue;
-            }
-            break output;
-        }
-    };
-    let missing = invoke_ready(&["status", "absent"]);
+    // The bridge and control-plane routes were awaited as readiness milestones
+    // above, so a single invocation is expected to reach the typed surface: a
+    // connection-level failure here is a regression to diagnose, not
+    // convergence to retry away.
+    let missing = invoke(&["status", "absent"]);
     assert!(
         !missing.status.success(),
         "status for an unknown workload must exit non-zero; stdout: {}; stderr: {}; state: {:#?}",
@@ -360,30 +377,21 @@ async fn identity_spine_onboards_and_reaches_the_control_plane() {
         Err(_elapsed) => panic!("handshake timed out; state: {:#?}", dump()),
     };
 
-    // The bridge creates a fresh channel for every stream; connection-level
-    // loss during that convergence is retried exactly like the CLI subprocess.
-    // A typed channel rejection remains fatal immediately.
-    let mut attempts = 0;
-    let mut rpc = loop {
-        let opening = client.rpc::<ControlRequest, ControlResponse>(CONTROL_URI);
-        match tokio::time::timeout(CONVERGENCE_BOUND, opening).await {
-            Ok(Ok(result)) => break result,
-            Ok(Err(error)) if attempts < 8 => {
-                eprintln!("control channel not ready ({attempts}): {error}");
-                attempts += 1;
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-            Ok(Err(error)) => panic!(
-                "control route channel open failed: {error}; state: {:#?}",
-                dump()
-            ),
-            Err(_elapsed) if attempts < 8 => {
-                eprintln!("control channel open timed out ({attempts})");
-                attempts += 1;
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-            Err(_elapsed) => panic!("channel open timed out; state: {:#?}", dump()),
-        }
+    // The bridge's route and the control plane's route were awaited as
+    // readiness milestones above, so a single bounded open is enough: the
+    // bound is a liveness backstop, not a retry window.
+    let mut rpc = match tokio::time::timeout(
+        CONVERGENCE_BOUND,
+        client.rpc::<ControlRequest, ControlResponse>(CONTROL_URI),
+    )
+    .await
+    {
+        Ok(Ok(rpc)) => rpc,
+        Ok(Err(error)) => panic!(
+            "control route channel open failed: {error}; state: {:#?}",
+            dump()
+        ),
+        Err(_elapsed) => panic!("control route channel open timed out; state: {:#?}", dump()),
     };
 
     let deploying = rpc.request(ControlRequest::Deploy {
@@ -430,7 +438,7 @@ async fn identity_spine_onboards_and_reaches_the_control_plane() {
         logs(),
     );
 
-    let successful = invoke_ready(&["status", "api"]);
+    let successful = invoke(&["status", "api"]);
     assert!(
         successful.status.success(),
         "a recorded workload exits zero; stdout: {}; stderr: {}; state: {:#?}",
@@ -488,10 +496,13 @@ async fn identity_spine_onboards_and_reaches_the_control_plane() {
     assert_eq!(revoke_guest.name, "identity-onboard");
 
     // The connector rebuilds its union verifier without the revoked anchor.
+    // Wait for the *post-revocation* rebuild by its unique summary: the
+    // onboarding leg already produced a "(1 anchors)" record, which the
+    // durable mirror retains.
     let rebuild_logs = wait_for_logs(
         &runtime,
         connector,
-        &[("rebuilt client anchor set", 1)],
+        &[("rebuilt client anchor set (0 anchors)", 1)],
         OBSERVATION_BOUND,
     );
     let rebuilds: Vec<String> = rebuild_logs

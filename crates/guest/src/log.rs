@@ -37,6 +37,13 @@ static FORWARDING: AtomicBool = AtomicBool::new(false);
 static LOGGING_STATE: OnceLock<LoggingState> = OnceLock::new();
 /// Once-per-process guard for the panic hook's last-words record.
 static PANIC_EMITTED: AtomicBool = AtomicBool::new(false);
+/// The most verbose level this guest publishes, stored as the [`LogLevel`]
+/// discriminant (which rises with severity: `Error` is `4`, `Trace` is `0`).
+/// A record is published when its level is at least as severe as this value.
+/// `Info` by default, so a `debug!` on a data path costs nothing until a
+/// deployment raises the level through [`set_max_level`].
+static MAX_LEVEL: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(LogLevel::Info as u8);
 
 /// Global logging state, initialised once via `init()`.
 struct LoggingState {
@@ -89,8 +96,45 @@ impl Drop for ForwardingGuard {
 }
 
 impl<S: tracing::Subscriber> Layer<S> for LogLayer {
+    // The level gate. Consulted on every event (the layer expresses no
+    // callsite interest), so raising or lowering the level at runtime takes
+    // effect immediately. An event below the level never reaches
+    // `forward_event`: no message formatting, no allocation, and no pass
+    // through the single-producer ring write that `ForwardingGuard`
+    // serialises across a pooled guest's workers.
+    fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+        level_enabled(metadata.level())
+    }
+
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
         forward_event(event);
+    }
+}
+
+/// Returns whether an event at `level` passes the gate (see [`MAX_LEVEL`]).
+fn level_enabled(level: &tracing::Level) -> bool {
+    LogLevel::from(*level) as u8 >= MAX_LEVEL.load(Ordering::Acquire)
+}
+
+/// Sets the most verbose level this guest publishes.
+///
+/// The default is [`LogLevel::Info`]: `debug!` and `trace!` records are
+/// discarded at the subscriber, before their message is formatted, so they
+/// can sit on a data path at no cost and be turned on for a deployment that
+/// needs them. The level is process-wide (a pooled guest has one log ring),
+/// not per worker.
+pub fn set_max_level(level: LogLevel) {
+    MAX_LEVEL.store(level as u8, Ordering::Release);
+}
+
+/// Returns the most verbose level this guest currently publishes.
+pub fn max_level() -> LogLevel {
+    match MAX_LEVEL.load(Ordering::Acquire) {
+        0 => LogLevel::Trace,
+        1 => LogLevel::Debug,
+        2 => LogLevel::Info,
+        3 => LogLevel::Warn,
+        _ => LogLevel::Error,
     }
 }
 
@@ -318,4 +362,88 @@ fn timestamp_ms() -> u64 {
     crate::time::now()
         .map(|nanos| nanos / 1_000_000)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Levels = std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>;
+
+    /// A layer whose `enabled` is the production gate and which records the
+    /// events that pass it.
+    struct Recorder(Levels);
+
+    impl<S: tracing::Subscriber> Layer<S> for Recorder {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+            level_enabled(metadata.level())
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(*event.metadata().level());
+        }
+    }
+
+    fn lock(levels: &Levels) -> std::sync::MutexGuard<'_, Vec<tracing::Level>> {
+        levels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The level gate decides by severity and is read on every event rather
+    /// than cached per callsite: a `debug!` is discarded at the default,
+    /// published once the level is raised, and discarded again when it is
+    /// lowered. `info!` is unaffected throughout.
+    #[test]
+    fn events_below_the_max_level_are_discarded_at_the_subscriber() {
+        let levels: Levels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let emit = || {
+            tracing::subscriber::with_default(
+                tracing_subscriber::registry().with(Recorder(std::sync::Arc::clone(&levels))),
+                || {
+                    tracing::trace!("gate probe");
+                    tracing::debug!("gate probe");
+                    tracing::info!("gate probe");
+                },
+            );
+        };
+
+        assert_eq!(max_level(), LogLevel::Info, "the default level is Info");
+        emit();
+        assert_eq!(
+            *lock(&levels),
+            vec![tracing::Level::INFO],
+            "trace and debug are discarded at the default"
+        );
+
+        set_max_level(LogLevel::Debug);
+        emit();
+        assert_eq!(
+            *lock(&levels),
+            vec![
+                tracing::Level::INFO,
+                tracing::Level::DEBUG,
+                tracing::Level::INFO,
+            ],
+            "raising the level publishes debug, still not trace"
+        );
+
+        set_max_level(LogLevel::Warn);
+        emit();
+        assert_eq!(
+            lock(&levels).len(),
+            3,
+            "lowering the level discards the info probe as well"
+        );
+
+        set_max_level(LogLevel::Info);
+        assert_eq!(
+            max_level(),
+            LogLevel::Info,
+            "the gate is restored for the other tests"
+        );
+    }
 }

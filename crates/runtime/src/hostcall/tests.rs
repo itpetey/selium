@@ -327,6 +327,7 @@ fn attach_isolation_prevents_guessing() {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn guesser");
@@ -413,6 +414,7 @@ fn attach_succeeds_with_explicit_resource_grant() {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn explicit-b");
@@ -499,6 +501,7 @@ fn child_grant_cannot_exceed_parent_authority() {
             ],
             tenant: Some("acme".to_string()),
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn contain-parent");
@@ -928,6 +931,7 @@ fn empty_selector_grant_is_unrestricted_within_capability() {
             grants: vec![CapabilityGrant::new(Capability::SharedMemory, vec![])],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("empty selector grant should be accepted");
@@ -1018,6 +1022,7 @@ fn failed_guest_attachment_leaves_no_mapping_and_teardown_reclaims_it() {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn consumer");
@@ -1819,6 +1824,7 @@ fn operation_ids_roll_over_without_saturating() {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn rollover guest");
@@ -2827,6 +2833,7 @@ fn record_resolved_region_grants_attach_authority() {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn consumer");
@@ -3298,6 +3305,7 @@ fn route_claim_requires_one_exact_root_uri() {
         grants: vec![capability],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     };
 
@@ -3534,6 +3542,7 @@ fn spawn_with_grants(runtime: &Runtime, grants: Vec<CapabilityGrant>) -> crate::
             grants,
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn hostcall test guest")
@@ -3555,6 +3564,7 @@ fn spawn_with_grants_and_tenant(
             grants,
             tenant: tenant.map(str::to_string),
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn hostcall test guest")
@@ -3853,6 +3863,7 @@ fn tenant_scoped_grant_enforces_isolation() {
             )],
             tenant: Some("acme".to_string()),
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn tenant-a guest");
@@ -3874,6 +3885,7 @@ fn tenant_scoped_grant_enforces_isolation() {
             )],
             tenant: Some("beta".to_string()),
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn tenant-b guest");
@@ -4044,6 +4056,7 @@ fn unevaluatable_selector_rejected_at_spawn() {
         )],
         tenant: None,
         discovery_service: false,
+        readiness_milestones: Vec::new(),
         handlers: Vec::new(),
     });
 
@@ -4308,8 +4321,393 @@ fn wait_register_records_the_waiting_process_keyed_by_region() {
         .get(&(guest.process_id, region_id))
         .expect("wait registered under (process, region)");
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries.first().map(|entry| entry.generation), Some(7));
     assert_eq!(entries.first().map(|entry| entry.task_id), Some(1));
+    assert_eq!(
+        entries.first().map(|entry| entry.region_id),
+        Some(region_id)
+    );
+}
+
+// scenario: selium-runtime/host-queue-receive-deadlines-are-driven/receive-times-out-without-any-wake
+#[test]
+fn parked_queue_recv_times_out_from_the_timer_driver_without_a_wake() {
+    let runtime = Runtime::default();
+    let receiver = spawn_with_grants(
+        &runtime,
+        vec![CapabilityGrant::new(
+            Capability::HostQueue,
+            vec![ResourceSelector::ResourceClass(ResourceClass::HostQueue)],
+        )],
+    )
+    .process_id;
+
+    let (create_status, create_op) = runtime.begin_hostcall(
+        receiver,
+        HostcallRequest::HostQueueCreate {
+            serving_tenant: None,
+        },
+    );
+    assert_eq!(create_status, selium_abi::HOSTCALL_STATUS_READY);
+    let CompletionState::Ready(HostcallOutput::HostQueue(queue)) =
+        runtime.poll_hostcall(receiver, create_op)
+    else {
+        panic!("receiver should create its queue");
+    };
+
+    // Accelerate the production 30 s deadline so the test observes the driven
+    // completion quickly.
+    runtime.inject_queue_recv_timeout(25);
+
+    let (status, recv_op) = runtime.begin_hostcall_with_task(
+        receiver,
+        HostcallRequest::HostQueueRecv {
+            local_id: queue.local_id,
+        },
+        Some(1),
+        None,
+    );
+    assert_eq!(status, selium_abi::HOSTCALL_STATUS_PENDING);
+
+    // No sender and no other wake: only the timer driver can complete this
+    // operation. Read the recorded state directly — polling would evaluate the
+    // deadline itself and prove nothing about the driver.
+    let start = std::time::Instant::now();
+    loop {
+        let state = runtime
+            .operations
+            .lock()
+            .get(&recv_op)
+            .map(|operation| operation.state.clone());
+        match state {
+            Some(HostOperationState::Failed(error)) => {
+                assert_eq!(error.code, AbiErrorCode::Timeout);
+                break;
+            }
+            Some(other) => {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(5),
+                    "the timer driver did not complete the parked receive; state={other:?}"
+                );
+            }
+            None => panic!("the parked operation disappeared"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // The guest-visible completion is the same typed timeout.
+    match runtime.poll_hostcall(receiver, recv_op) {
+        CompletionState::Failed(error) => assert_eq!(error.code, AbiErrorCode::Timeout),
+        other => panic!("expected a typed timeout, got {other:?}"),
+    }
+}
+
+/// A parked receive completed by a sender must stay completed: a driven
+/// deadline that fires later must not retroactively overwrite the success
+/// with a timeout — the queued item was already consumed and any handed-off
+/// region ownership already transferred.
+#[test]
+fn sender_completion_is_not_overwritten_by_the_driven_deadline() {
+    let runtime = Runtime::default();
+    let receiver = spawn_with_grants(
+        &runtime,
+        vec![CapabilityGrant::new(
+            Capability::HostQueue,
+            vec![ResourceSelector::ResourceClass(ResourceClass::HostQueue)],
+        )],
+    )
+    .process_id;
+
+    let (create_status, create_op) = runtime.begin_hostcall(
+        receiver,
+        HostcallRequest::HostQueueCreate {
+            serving_tenant: None,
+        },
+    );
+    assert_eq!(create_status, selium_abi::HOSTCALL_STATUS_READY);
+    let CompletionState::Ready(HostcallOutput::HostQueue(queue)) =
+        runtime.poll_hostcall(receiver, create_op)
+    else {
+        panic!("receiver should create its queue");
+    };
+
+    // The sender is fully attached before the receive parks, so the item is
+    // delivered well inside the accelerated deadline below.
+    let sender = spawn_with_grants_and_tenant(
+        &runtime,
+        "driven-deadline-sender",
+        vec![CapabilityGrant::new(
+            Capability::HostQueue,
+            vec![ResourceSelector::ExplicitResource(
+                ResourceIdentity::Shared(queue.shared_id),
+            )],
+        )],
+        None,
+    )
+    .process_id;
+    let (attach_status, attach_op) = runtime.begin_hostcall(
+        sender,
+        HostcallRequest::HostQueueAttach {
+            shared_id: queue.shared_id,
+        },
+    );
+    assert_eq!(attach_status, selium_abi::HOSTCALL_STATUS_READY);
+    let CompletionState::Ready(HostcallOutput::HostQueue(sender_queue)) =
+        runtime.poll_hostcall(sender, attach_op)
+    else {
+        panic!("sender should attach the receiver's queue");
+    };
+
+    // Accelerate the production 30 s deadline so a stale driven deadline
+    // would fire within the test's sleep below.
+    runtime.inject_queue_recv_timeout(25);
+
+    let (recv_status, recv_op) = runtime.begin_hostcall_with_task(
+        receiver,
+        HostcallRequest::HostQueueRecv {
+            local_id: queue.local_id,
+        },
+        Some(1),
+        None,
+    );
+    assert_eq!(recv_status, selium_abi::HOSTCALL_STATUS_PENDING);
+
+    // Deliver the item: the sender path completes the parked receive with
+    // the value.
+    let (send_status, _send_op) = runtime.begin_hostcall(
+        sender,
+        HostcallRequest::HostQueueSend {
+            local_id: sender_queue.local_id,
+            value: 4242,
+            metadata: Vec::new(),
+        },
+    );
+    assert_eq!(send_status, selium_abi::HOSTCALL_STATUS_READY);
+    assert!(
+        matches!(
+            runtime.poll_hostcall(receiver, recv_op),
+            CompletionState::Ready(HostcallOutput::ConnectionInfo { value, .. }) if value == 4242
+        ),
+        "the sender path should complete the parked receive"
+    );
+
+    // Sleep past the accelerated deadline: if the driven deadline still
+    // fires, it must not overwrite the successful completion.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    assert!(
+        matches!(
+            runtime.poll_hostcall(receiver, recv_op),
+            CompletionState::Ready(HostcallOutput::ConnectionInfo { value, .. }) if value == 4242
+        ),
+        "a stale driven deadline must not overwrite the sender completion"
+    );
+
+    // A further poll does not produce a timeout either.
+    assert!(
+        matches!(
+            runtime.poll_hostcall(receiver, recv_op),
+            CompletionState::Ready(HostcallOutput::ConnectionInfo { value, .. }) if value == 4242
+        ),
+        "the completed receive must stay ready, never a timeout"
+    );
+}
+
+/// The driven-deadline completion is state-guarded at the `complete_deadline`
+/// level: a deadline whose operation already completed another way is a
+/// no-op — the recorded state is left untouched and no wake is delivered.
+#[test]
+fn complete_deadline_leaves_an_already_completed_operation_untouched() {
+    use std::sync::{Arc, Mutex as StdMutex};
+    use wasmtiny::runtime::{Limits, Memory as WasmMemory, MemoryType};
+
+    let runtime = Runtime::default();
+    let process_id = 4242;
+
+    // A scratch mailbox makes the wake path observable: a delivered wake
+    // advances the mailbox ring's tail.
+    let memory = Arc::new(StdMutex::new(
+        WasmMemory::new(MemoryType {
+            limits: Limits::Min(1),
+            shared: false,
+        })
+        .expect("scratch memory"),
+    ));
+    runtime.register_mailbox(
+        process_id,
+        Arc::new(crate::mailbox::GuestMailbox::new(memory.clone(), 0)),
+    );
+
+    // Two operations that already completed via their values: neither is in
+    // a wait state, so both deadlines are stale.
+    let timeout_operation_id = 9001;
+    let sleep_operation_id = 9002;
+    {
+        let mut operations = runtime.operations.lock();
+        operations.insert(
+            timeout_operation_id,
+            HostOperation {
+                process_id,
+                task_id: Some(1),
+                state: HostOperationState::Ready(HostcallOutput::ConnectionInfo {
+                    client_process_id: 7,
+                    value: 4242,
+                    metadata: Vec::new(),
+                }),
+            },
+        );
+        operations.insert(
+            sleep_operation_id,
+            HostOperation {
+                process_id,
+                task_id: Some(2),
+                state: HostOperationState::Ready(HostcallOutput::ConnectionInfo {
+                    client_process_id: 7,
+                    value: 9242,
+                    metadata: Vec::new(),
+                }),
+            },
+        );
+    }
+
+    let tail_before = memory
+        .lock()
+        .expect("memory lock")
+        .read_u32(selium_abi::mailbox::TAIL_OFFSET as u32)
+        .expect("read tail");
+
+    // The driver declares both deadlines due against the completed
+    // operations.
+    runtime.complete_deadline(&crate::timer::SleepRequest {
+        deadline: std::time::Instant::now(),
+        operation_id: timeout_operation_id,
+        process_id,
+        task_id: 1,
+        completion: crate::timer::TimerCompletion::HostQueueRecvTimeout,
+    });
+    runtime.complete_deadline(&crate::timer::SleepRequest {
+        deadline: std::time::Instant::now(),
+        operation_id: sleep_operation_id,
+        process_id,
+        task_id: 2,
+        completion: crate::timer::TimerCompletion::Sleep,
+    });
+
+    // The completions stand: neither Ready output was overwritten (with the
+    // receive timeout or the sleep's empty output).
+    let operations = runtime.operations.lock();
+    for (operation_id, expected_value) in [(timeout_operation_id, 4242), (sleep_operation_id, 9242)]
+    {
+        match operations
+            .get(&operation_id)
+            .map(|operation| operation.state.clone())
+        {
+            Some(HostOperationState::Ready(HostcallOutput::ConnectionInfo { value, .. })) => {
+                assert_eq!(value, expected_value);
+            }
+            other => panic!("operation {operation_id} must stay ready, got {other:?}"),
+        }
+    }
+    drop(operations);
+
+    // And no wake was delivered: the mailbox ring did not advance.
+    let tail_after = memory
+        .lock()
+        .expect("memory lock")
+        .read_u32(selium_abi::mailbox::TAIL_OFFSET as u32)
+        .expect("read tail");
+    assert_eq!(
+        tail_before, tail_after,
+        "a stale deadline must not deliver a wake"
+    );
+}
+
+/// A connection the kernel queued **before** the receiver's first receive
+/// ran (an external client that reached the listener while the receiver was
+/// still starting) is handed off with ownership on the immediate-receive
+/// path, exactly as it is on the re-poll after a park. The kernel creates an
+/// accepted connection's stream region outside the owner table, so the
+/// receive must grant it to the receiver explicitly; only the re-poll path
+/// used to, so an already-queued connection left the receiver without
+/// ownership and its attach was denied — the connection was dropped.
+#[test]
+fn an_already_queued_kernel_connection_grants_the_receiver_ownership() {
+    let runtime = Runtime::default();
+    let receiver = spawn_with_grants(
+        &runtime,
+        vec![
+            CapabilityGrant::new(
+                Capability::SharedMemory,
+                vec![ResourceSelector::ResourceClass(ResourceClass::SharedRegion)],
+            ),
+            CapabilityGrant::new(
+                Capability::HostQueue,
+                vec![ResourceSelector::ResourceClass(ResourceClass::HostQueue)],
+            ),
+        ],
+    );
+    let (create_status, create_op) = runtime.begin_hostcall(
+        receiver.process_id,
+        HostcallRequest::HostQueueCreate {
+            serving_tenant: None,
+        },
+    );
+    assert_eq!(create_status, selium_abi::HOSTCALL_STATUS_READY);
+    let CompletionState::Ready(HostcallOutput::HostQueue(queue)) =
+        runtime.poll_hostcall(receiver.process_id, create_op)
+    else {
+        panic!("the receiver should create its listener queue");
+    };
+
+    // The kernel creates the accepted connection's stream region itself,
+    // outside the owner table, and queues it on the listener as process 0
+    // (the network poller's accept path).
+    let (region_id, _len) = runtime
+        .kernel()
+        .memory()
+        .allocate_shared_region(65_536)
+        .expect("allocate the accepted connection's stream region");
+    assert!(
+        !runtime.owns_or_attached_region(receiver.process_id, region_id),
+        "the kernel-created region starts outside every owner table"
+    );
+    let slot = runtime
+        .reserve_queue_item(queue.shared_id)
+        .expect("reserve the connection's pipe slot");
+    runtime
+        .kernel()
+        .queues()
+        .host_queue_send(queue.local_id, 0, region_id, Vec::new())
+        .expect("the kernel queues the accepted connection");
+    if let Some(mut reservation) = slot {
+        reservation.commit();
+    }
+
+    // The receiver's first receive finds the connection already queued: the
+    // immediate-receive path, with no park and no re-poll.
+    let (recv_status, recv_op) = runtime.begin_hostcall(
+        receiver.process_id,
+        HostcallRequest::HostQueueRecv {
+            local_id: queue.local_id,
+        },
+    );
+    assert_eq!(recv_status, selium_abi::HOSTCALL_STATUS_READY);
+    assert!(matches!(
+        runtime.poll_hostcall(receiver.process_id, recv_op),
+        CompletionState::Ready(HostcallOutput::ConnectionInfo {
+            client_process_id: 0,
+            value,
+            ..
+        }) if value == region_id
+    ));
+
+    assert!(
+        runtime.owns_or_attached_region(receiver.process_id, region_id),
+        "an already-queued kernel connection must grant the receiver ownership \
+         of its stream region, or the receiver cannot attach it"
+    );
+    runtime
+        .stop_process(receiver.process_id)
+        .expect("receiver teardown");
 }
 
 // --- Spec traceability (scripts/check-traceability.sh) -------------------

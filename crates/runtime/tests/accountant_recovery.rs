@@ -28,7 +28,9 @@ use selium_accountant::{
     ACCOUNTANT_ENTRYPOINT, BOOKKEEPER_ENTRYPOINT, LEDGER_LOG, LedgerRecord, Usage,
     accountant_grants, bookkeeper_grants,
 };
-use selium_runtime::{Runtime, RuntimeConfig, SystemGuestDescriptor};
+use selium_runtime::{
+    ReadinessMilestoneDeclaration, ReadinessTrigger, Runtime, RuntimeConfig, SystemGuestDescriptor,
+};
 use spine_common::{
     StateRoot, discovery_descriptor, read_wasm, runtime_in_state_root, store_descriptor,
 };
@@ -121,8 +123,8 @@ async fn accountant_ledger_survives_restart_and_reauthors_enforcement() {
         .expect("respawn accountant");
     let respawn = respawn_report.guests.first().expect("respawned accountant");
 
-    // There is no readiness signal: drive the respawned guest and wait for the
-    // re-authored enforcement to become observable.
+    // Bootstrap returned once the respawned accountant served its route; the
+    // enforcement re-authoring follows that, so it is still waited for.
     wait_for_enforcement_reauthored(&runtime, Some(respawn.process_id), RECOVERY_BOUND);
     assert_enforcement_reauthored(&runtime);
 
@@ -147,6 +149,14 @@ fn accounting_descriptor(
         grants,
         tenant: None,
         discovery_service: false,
+        // Both accounting entrypoints serve a resource before they do
+        // anything else (the narrowing table, the bucket topic), which is
+        // the host-visible step a ledger that fails to replay never reaches:
+        // an accountant that exits before it fails bootstrap by name.
+        readiness_milestones: vec![ReadinessMilestoneDeclaration::startup(
+            "route-ready",
+            ReadinessTrigger::RouteReady,
+        )],
         handlers: Vec::new(),
     }
 }

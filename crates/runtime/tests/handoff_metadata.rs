@@ -221,6 +221,7 @@ fn spawn_guest(
                 grants,
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             state_dir: None,

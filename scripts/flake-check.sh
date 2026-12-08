@@ -19,6 +19,10 @@
 #   scripts/flake-check.sh --runs 3        # pack three times, compare
 #   scripts/flake-check.sh --no-retry      # pack once, no retry
 #
+# Environment:
+#   FLAKE_PACK_WATCHDOG   seconds allowed per pack run (default 3600)
+#   FLAKE_RETRY_WATCHDOG  seconds allowed per failed-test retry (default 900)
+#
 # The pack is the documented one:
 #   cargo test -p selium-runtime --tests --no-fail-fast -- --ignored \
 #       --skip soak_ --skip format_truncation_ --skip format_corrupt_ \
@@ -39,6 +43,11 @@ cd "$ROOT"
 
 RUNS=1
 RETRY=1
+
+# Per-invocation watchdog budgets (seconds). A hung pack run is stopped and the
+# hung test named, so the remaining runs and the flake summary still complete.
+FLAKE_PACK_WATCHDOG="${FLAKE_PACK_WATCHDOG:-3600}"
+FLAKE_RETRY_WATCHDOG="${FLAKE_RETRY_WATCHDOG:-900}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -72,6 +81,46 @@ LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/selium-flake-XXXXXX")"
 cleanup() { rm -rf "$LOG_DIR"; }
 trap cleanup EXIT
 
+# ---------------------------------------------------------------------------
+# Pack prerequisites. The plain guests build themselves through
+# `read_guest_wasm`, but the atomics demo guests are only produced by
+# `scripts/build-all.sh`. A missing atomics artifact otherwise masquerades as a
+# failing wake/multithreaded test, so every pack-running lane seeds the
+# prerequisites here first and treats absence as a setup error, not a test
+# failure.
+# ---------------------------------------------------------------------------
+TARGET_ROOT="${CARGO_TARGET_DIR:-$ROOT/target}"
+ATOMICS_ARTIFACTS=(
+  "wasm32-unknown-unknown/debug/selium_net_demo_atomics.wasm"
+  "wasm32-unknown-unknown/debug/selium_mt_demo_atomics.wasm"
+)
+
+ensure_pack_prerequisites() {
+  local missing=()
+  local artifact
+  for artifact in "${ATOMICS_ARTIFACTS[@]}"; do
+    [ -f "$TARGET_ROOT/$artifact" ] || missing+=("$artifact")
+  done
+  [ "${#missing[@]}" -eq 0 ] && return 0
+
+  echo "flake-check: building missing pack prerequisites: ${missing[*]}"
+  if ! scripts/build-all.sh --atomics-only; then
+    echo "flake-check: setup error: could not build pack prerequisites" >&2
+    return 2
+  fi
+
+  for artifact in "${ATOMICS_ARTIFACTS[@]}"; do
+    if [ ! -f "$TARGET_ROOT/$artifact" ]; then
+      echo "flake-check: setup error: missing pack prerequisite $artifact" >&2
+      return 2
+    fi
+  done
+}
+
+if ! ensure_pack_prerequisites; then
+  exit 2
+fi
+
 # Runs the pack, tees the output to $1, and records failures and the binary
 # each failing test came from.
 run_pack() {
@@ -79,16 +128,24 @@ run_pack() {
   local failed_file="$2"
   local binary_file="$3"
 
-  cargo test -p selium-runtime --tests --no-fail-fast -- \
+  scripts/watchdog.sh "$FLAKE_PACK_WATCHDOG" "flake-check pack run" -- \
+    cargo test -p selium-runtime --tests --no-fail-fast -- \
     --ignored --skip soak_ --skip format_truncation_ --skip format_corrupt_ \
     --skip format_torn_ 2>&1 | tee "$log"
   local status="${PIPESTATUS[0]}"
+
+  # Cargo prints its `Running tests/<stem>.rs` lines indented, and the gate
+  # runs with CARGO_TERM_COLOR=always, which wraps them (and the libtest
+  # result markers) in ANSI SGR sequences. Strip them once so the name/stem
+  # extraction below matches plain text; the raw log is kept for triage.
+  local clean_log="$log.clean"
+  sed $'s/\033\\[[0-9;]*m//g' "$log" >"$clean_log"
 
   # A failing test prints `test <name> ... FAILED` under the `Running
   # tests/<stem>.rs` line for its binary; record both so a retry can target the
   # exact binary.
   awk '
-    /^Running tests\/.*\.rs / {
+    /^[[:space:]]*Running tests\/.*\.rs / {
       stem = $2
       sub(/^tests\//, "", stem)
       sub(/\.rs$/, "", stem)
@@ -99,7 +156,7 @@ run_pack() {
       sub(/ \.\.\. FAILED$/, "", name)
       print name "\t" stem
     }
-  ' "$log" | sort -u >"$binary_file"
+  ' "$clean_log" | sort -u >"$binary_file"
 
   cut -f1 "$binary_file" >"$failed_file"
   return "$status"
@@ -110,7 +167,8 @@ retry_test() {
   local test_name="$1"
   local stem="$2"
   echo "flake-check: retrying $test_name in tests/$stem.rs"
-  cargo test -p selium-runtime --test "$stem" -- --ignored --exact "$test_name" 2>&1 |
+  scripts/watchdog.sh "$FLAKE_RETRY_WATCHDOG" "flake-check retry $test_name" -- \
+    cargo test -p selium-runtime --test "$stem" -- --ignored --exact "$test_name" 2>&1 |
     tee -a "$LOG_DIR/retry.log"
   return "${PIPESTATUS[0]}"
 }
@@ -127,7 +185,7 @@ for ((run = 1; run <= RUNS; run++)); do
     FAILED=1
     echo "flake-check: run $run FAILED"
   fi
-  sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$log" | sort -u >"$LOG_DIR/passed-$run"
+  sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$log.clean" | sort -u >"$LOG_DIR/passed-$run"
 done
 
 # Every test that failed at least once, across all runs.

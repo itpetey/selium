@@ -30,6 +30,7 @@ fn an_owner_push_authorisation_admits_exactly_the_named_peer() {
                 grants: vec![queue_grant()],
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             })
             .expect("spawn guest")
@@ -320,6 +321,7 @@ fn foundation_crates_work_together_through_hostcalls() {
                 )],
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             state_dir: None,
@@ -365,6 +367,7 @@ fn hostcalls_enforce_session_grants() {
                 )],
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             state_dir: None,
@@ -625,6 +628,7 @@ fn resolve_basis_allows_foreign_queue_attach() {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn owner");
@@ -643,6 +647,7 @@ fn resolve_basis_allows_foreign_queue_attach() {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn resolver");
@@ -661,6 +666,7 @@ fn resolve_basis_allows_foreign_queue_attach() {
             )],
             tenant: None,
             discovery_service: false,
+            readiness_milestones: Vec::new(),
             handlers: Vec::new(),
         })
         .expect("spawn intruder");
@@ -910,6 +916,7 @@ fn spawn_guest(
                 grants,
                 tenant: None,
                 discovery_service: false,
+                readiness_milestones: Vec::new(),
                 handlers: Vec::new(),
             }],
             state_dir: None,

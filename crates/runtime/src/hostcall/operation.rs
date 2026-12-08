@@ -11,7 +11,7 @@ use std::{collections::HashMap, time::Instant};
 use super::{HostOperation, HostOperationState, MAX_OPERATIONS_PER_PROCESS};
 use selium_abi::{
     AbiError, AbiErrorCode, CompletionState, HostcallOutput, HostcallRequest, OperationId,
-    ProcessId, ResourceClass, TaskId,
+    ProcessId, TaskId,
 };
 use wasmtiny::runtime::SharedMemory;
 
@@ -95,26 +95,58 @@ impl Runtime {
         // Ready immediately; the wake comes later via mailbox.
         if let HostOperationState::Ready(_) = &state
             && let Some(tid) = task_id
-            && let Some((region_id, generation)) = wait_register
+            && let Some((region_id, _generation)) = wait_register
         {
-            self.register_wait(process_id, tid, region_id, generation);
+            self.register_wait(process_id, tid, region_id);
         }
 
-        // Hand the guest's sleep deadline to the runtime's timer driver, which
-        // owns the deadline queue and delivers the completion wake through the
-        // ordinary mailbox path. The driver runs on its own thread, so the
-        // wake lands whether the caller is on a Tokio thread, a kernel poller
-        // thread, or anywhere else — and cannot be dropped along with an
-        // executor that happened to be borrowed here.
-        if let HostOperationState::SleepWait { deadline } = state
-            && let Some(tid) = task_id
-        {
-            crate::timer::TimerDriver::for_runtime(self).schedule(crate::timer::SleepRequest {
-                deadline,
-                operation_id,
-                process_id,
-                task_id: tid,
-            });
+        // Hand a guest deadline to the runtime's timer driver, which owns the
+        // deadline queue and delivers the completion wake through the ordinary
+        // mailbox path. The driver runs on its own thread, so the wake lands
+        // whether the caller is on a Tokio thread, a kernel poller thread, or
+        // anywhere else — and cannot be dropped along with an executor that
+        // happened to be borrowed here. A parked queue receive is driven the
+        // same way, so it completes at its deadline even when no sender ever
+        // wakes the guest.
+        if let Some(tid) = task_id {
+            let completion = match &state {
+                HostOperationState::SleepWait { deadline } => {
+                    // A sleep does not need a task tracked separately: the
+                    // driver completes it through the process mailbox.
+                    Some(crate::timer::SleepRequest {
+                        deadline: *deadline,
+                        operation_id,
+                        process_id,
+                        task_id: tid,
+                        completion: crate::timer::TimerCompletion::Sleep,
+                    })
+                }
+                HostOperationState::HostQueueRecvWait { deadline, .. } => {
+                    Some(crate::timer::SleepRequest {
+                        deadline: *deadline,
+                        operation_id,
+                        process_id,
+                        task_id: tid,
+                        completion: crate::timer::TimerCompletion::HostQueueRecvTimeout,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(request) = completion {
+                // No silent no-timer mode: if the driver thread never started,
+                // the guest must see a typed failure rather than a deadline
+                // that can never fire.
+                if let Err(error) = crate::timer::TimerDriver::ensure_started(self) {
+                    if let Some(operation) = self.operations.lock().get_mut(&operation_id) {
+                        operation.state = HostOperationState::Failed(selium_abi::AbiError::new(
+                            selium_abi::AbiErrorCode::Internal,
+                            error.to_string(),
+                        ));
+                    }
+                    return (selium_abi::HOSTCALL_STATUS_FAILED, operation_id);
+                }
+                crate::timer::TimerDriver::for_runtime(self).schedule(request);
+            }
         }
 
         (status, operation_id)
@@ -174,7 +206,8 @@ impl Runtime {
             ));
         }
 
-        match operation.state.clone() {
+        let mut stale_deadline = None;
+        let completion = match operation.state.clone() {
             HostOperationState::Dispatching => CompletionState::Pending { operation_id },
             HostOperationState::Ready(output) => CompletionState::Ready(output.clone()),
             HostOperationState::Failed(error) => CompletionState::Failed(error.clone()),
@@ -188,30 +221,29 @@ impl Runtime {
                                 .host_queue_shared_id(local_id)
                                 .unwrap_or_default(),
                         );
-                        // Queue handoff: transfer region ownership on recv.
-                        self.transfer_region_ownership_on_recv(
+                        // Queue handoff: the item's resource enters the
+                        // receiver's table — transferred from a guest sender,
+                        // granted explicitly when the kernel originated it
+                        // (the same completion as every other receive path).
+                        self.hand_off_received_region(
                             operation.process_id,
                             client_process_id,
                             value,
                         );
-                        if client_process_id == 0 {
-                            // Kernel-originated rendezvous (e.g. the network
-                            // poller enqueuing an accepted connection's
-                            // stream region): the kernel created and owns
-                            // the region outside `shared_resource_owners`,
-                            // so grant it to the receiver explicitly.
-                            self.claim_shared_resource(
-                                operation.process_id,
-                                ResourceClass::SharedRegion,
-                                value,
-                            );
-                        }
                         let output = HostcallOutput::ConnectionInfo {
                             client_process_id,
                             value,
                             metadata,
                         };
                         operation.state = HostOperationState::Ready(output.clone());
+                        // The receive completed here, so the deadline
+                        // `begin_hostcall` scheduled with the timer driver is
+                        // now stale: retire it once the operations lock is
+                        // released. Only a task-tracked operation has a
+                        // scheduled entry.
+                        if operation.task_id.is_some() {
+                            stale_deadline = Some(operation_id);
+                        }
                         CompletionState::Ready(output)
                     }
                     Ok(None) if Instant::now() >= deadline => {
@@ -232,7 +264,16 @@ impl Runtime {
                     CompletionState::Pending { operation_id }
                 }
             }
+        };
+        drop(operations);
+        // Retire the stale deadline so the timer driver cannot fire it into an
+        // operation that already completed.
+        if let Some(operation_id) = stale_deadline
+            && let Some(driver) = self.timer_driver.get()
+        {
+            driver.cancel_operation(operation_id);
         }
+        completion
     }
 
     /// Drops a hostcall operation if it belongs to the supplied process.
@@ -244,10 +285,13 @@ impl Runtime {
         if operation.process_id != process_id {
             return false;
         }
-        let was_sleep = matches!(operation.state, HostOperationState::SleepWait { .. });
+        let was_deadline_waited = matches!(
+            operation.state,
+            HostOperationState::SleepWait { .. } | HostOperationState::HostQueueRecvWait { .. }
+        );
         operations.remove(&operation_id);
         drop(operations);
-        if was_sleep && let Some(driver) = self.timer_driver.get() {
+        if was_deadline_waited && let Some(driver) = self.timer_driver.get() {
             driver.cancel_operation(operation_id);
         }
         true

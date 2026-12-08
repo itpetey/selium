@@ -13,7 +13,7 @@ use selium_shm::{
     rpc::{self, OwnedRpcClient},
     transport::ShmTransport,
 };
-use selium_wire::{LiveTableView, framed::FramedRead, pubsub::Subscriber};
+use selium_wire::{LiveTableRecord, LiveTableView, framed::FramedRead, pubsub::Subscriber};
 
 use crate::{
     GuestError,
@@ -387,18 +387,12 @@ impl Context {
             .map_err(|error| GuestError::from(error).context("route table view"))?;
         // Authoritative seed: a one-shot resolve is not subject to ring wrap.
         let seed = self.lookup(uri).await?;
-        // Read the baseline version *after* the seed, so it can only lag the
-        // seed — never lead it. A change published between the resolve and this
-        // read is therefore reported once as a real replacement, while a change
-        // published before both is already in the seed and produces no
-        // duplicate `Appeared`+`Replaced` pair.
         view.sync()
             .map_err(|error| GuestError::from(error).context("route table sync"))?;
-        let version = view
+        let record = view
             .get_record(&uri.to_string())
-            .map_err(|error| GuestError::from(error).context("route table read"))?
-            .map(|record| record.version)
-            .unwrap_or(0);
+            .map_err(|error| GuestError::from(error).context("route table read"))?;
+        let (seed, version) = reconcile_watch_seed(seed, record);
         Ok(RouteWatch::new(uri.to_string(), seed, version, view))
     }
 
@@ -821,6 +815,34 @@ fn health_uri(tenant: Option<&str>, name: &str) -> String {
     )
 }
 
+// Reconciles a route watch's authoritative seed (a one-shot resolve) with the
+// route table's current record, which is read *after* the seed and is
+// therefore at least as new.
+//
+// A registration that lands between the resolve and the table read leaves the
+// two disagreeing: the seed says the route is absent, the table says it is
+// present. Taking the table's version as the change baseline then made the
+// watch wait for a change *newer* than the registration itself, so the
+// appearance was never reported and a consumer parked until its readiness
+// bound expired. With guests booting concurrently (a pooled provider
+// registers while its consumer starts), that was one boot-time `route did
+// not become ready`. The record wins whenever there is one: a present row
+// seeds the watch as already appeared, a tombstone as absent.
+//
+// With no row the registry may simply lead the table (a registration is
+// recorded before it is published), so the seed stands and the row's later
+// publication is absorbed by `RouteWatch::try_next` when it carries the same
+// target.
+fn reconcile_watch_seed(
+    seed: Option<ResourceTarget>,
+    record: Option<LiveTableRecord<ResourceTarget>>,
+) -> (Option<ResourceTarget>, u64) {
+    match record {
+        Some(record) => (record.value, record.version),
+        None => (seed, 0),
+    }
+}
+
 /// Awaits the watch's next event, bounded by `deadline`.
 ///
 /// Returns `Ok(None)` when the deadline expires first. The watch is polled in
@@ -848,6 +870,74 @@ async fn next_event_before(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn route_target(id: u64) -> ResourceTarget {
+        ResourceTarget {
+            uri: format!("sel:///region/{id}"),
+            host_id: String::new(),
+            resource_id: id,
+            interface: None,
+            tenant: None,
+            class: ResourceClass::SharedRegion,
+            labels: Vec::new(),
+        }
+    }
+
+    /// A provider that registers between a watch's seed resolve and its
+    /// table read must be reported as appeared. Taking the table's version
+    /// as the baseline swallowed exactly that registration, and a consumer
+    /// parked until its readiness bound expired.
+    #[test]
+    fn a_registration_between_the_seed_and_the_table_read_seeds_the_watch_as_appeared() {
+        let record = LiveTableRecord {
+            value: Some(route_target(9)),
+            version: 4,
+        };
+        let (seed, version) = reconcile_watch_seed(None, Some(record));
+        assert_eq!(seed.map(|target| target.resource_id), Some(9));
+        assert_eq!(version, 4);
+    }
+
+    /// A revocation in the same window seeds the watch as absent, at the
+    /// tombstone's version.
+    #[test]
+    fn a_tombstone_between_the_seed_and_the_table_read_seeds_the_watch_as_absent() {
+        let record = LiveTableRecord {
+            value: None,
+            version: 7,
+        };
+        let (seed, version) = reconcile_watch_seed(Some(route_target(9)), Some(record));
+        assert_eq!(seed, None);
+        assert_eq!(version, 7);
+    }
+
+    /// The table is read after the seed, so its record is at least as new:
+    /// it wins even over a seed that names another target.
+    #[test]
+    fn the_table_record_wins_over_an_older_seed_naming_another_target() {
+        let record = LiveTableRecord {
+            value: Some(route_target(10)),
+            version: 3,
+        };
+        let (seed, version) = reconcile_watch_seed(Some(route_target(9)), Some(record));
+        assert_eq!(seed.map(|target| target.resource_id), Some(10));
+        assert_eq!(version, 3);
+    }
+
+    /// The registry leads the table: a resolved route whose row is not yet
+    /// published keeps its seed, and the row's later publication is absorbed
+    /// by the watch rather than reported as a replacement.
+    #[test]
+    fn a_seeded_route_with_no_row_yet_keeps_its_seed() {
+        let (seed, version) = reconcile_watch_seed(Some(route_target(9)), None);
+        assert_eq!(seed.map(|target| target.resource_id), Some(9));
+        assert_eq!(version, 0);
+    }
+
+    #[test]
+    fn an_absent_route_with_no_row_starts_at_version_zero() {
+        assert_eq!(reconcile_watch_seed(None, None), (None, 0));
+    }
 
     #[tokio::test]
     async fn create_region_preserves_allocation_abi_errors() {

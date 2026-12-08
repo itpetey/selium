@@ -98,6 +98,9 @@ async fn http_demo(mut ctx: Context) -> anyhow::Result<()> {
             }
         };
 
+        // Per-request records are `debug!`: discarded at the SDK's default
+        // `Info` level, so the data path pays nothing for them.
+        selium_guest::debug!("http-demo: accepted unary session");
         spawn(async move {
             loop {
                 let request = match connection.recv().await {
@@ -108,6 +111,7 @@ async fn http_demo(mut ctx: Context) -> anyhow::Result<()> {
                         break;
                     }
                 };
+                selium_guest::debug!("http-demo: received request");
                 let payload = match request.payload() {
                     Ok(payload) => payload,
                     Err(error) => {
@@ -130,9 +134,12 @@ async fn http_demo(mut ctx: Context) -> anyhow::Result<()> {
                     headers: Vec::new(),
                     body: body.into_bytes(),
                 };
-                if let Err(error) = request.reply(response).await {
-                    warn!("http-demo: reply failed: {error}");
-                    break;
+                match request.reply(response).await {
+                    Ok(()) => selium_guest::debug!("http-demo: replied"),
+                    Err(error) => {
+                        warn!("http-demo: reply failed: {error}");
+                        break;
+                    }
                 }
             }
         });

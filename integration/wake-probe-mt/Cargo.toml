@@ -1,0 +1,25 @@
+[package]
+name = "selium-wake-probe-mt"
+version.workspace = true
+edition.workspace = true
+description = "Pooled cross-guest wake probe test fixture guest"
+readme.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = { workspace = true, features = ["std"] }
+selium-guest = { workspace = true, features = ["multithreaded"] }
+selium-shm.workspace = true
+selium-wire.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[lints]
+workspace = true

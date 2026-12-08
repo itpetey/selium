@@ -407,6 +407,11 @@ impl Runtime {
     ) -> Result<()> {
         // The process's fast-path capability vote is moot once it is gone.
         self.process_fastpath.lock().remove(&process_id);
+        // So is its execution-mode record: a reused process id must not keep
+        // routing wakes to the pooled carrier (or the cooperative ring).
+        self.pooled_processes.lock().remove(&process_id);
+        // And its generation-wait registrations: it can never re-poll.
+        self.drop_waits_for_process(process_id);
         // Its metering accumulators are moot too.
         self.metering.lock().remove(process_id);
         // And so is its CPU budget window, so a later spawn reusing the id

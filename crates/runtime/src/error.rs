@@ -29,6 +29,43 @@ pub enum Error {
     #[error("guest entrypoint returned an error: {0}")]
     /// Guest entrypoint returned a non-zero exit code.
     EntrypointFailed(String),
+    #[error(
+        "guest {0} exports the worker entry without the shared-memory/atomic-notify \
+         shape a worker pool needs; rebuild it on the atomics path"
+    )]
+    /// The module claims pooled execution but was not built with the atomics
+    /// target: it has no shared memory for the wake bitmap and no atomic
+    /// notify to release a parked worker, so a pool would poll its wake word
+    /// instead of sleeping on it.
+    InvalidPooledModule(String),
+    #[error(
+        "guest {guest} exited before reaching startup milestone {milestone:?} during \
+         bootstrap; guest logs: {logs:?}"
+    )]
+    /// A pooled guest's process exited before its declared startup milestone
+    /// fired, so bootstrap cannot report it resident.
+    GuestStartupFailed {
+        /// Guest name from the descriptor.
+        guest: String,
+        /// Declared startup milestone that never fired.
+        milestone: String,
+        /// The guest's own log tail (the diagnosis, e.g. the TLS-material error).
+        logs: Vec<String>,
+    },
+    #[error(
+        "guest {guest} did not reach startup milestone {milestone:?} within {waited:?} \
+         during bootstrap"
+    )]
+    /// A pooled guest neither fired its startup milestone nor exited inside the
+    /// bootstrap liveness backstop.
+    GuestStartupTimedOut {
+        /// Guest name from the descriptor.
+        guest: String,
+        /// Declared startup milestone that never fired.
+        milestone: String,
+        /// How long bootstrap waited.
+        waited: std::time::Duration,
+    },
     #[error("guest does not advertise ABI compatibility (host ABI version {host})")]
     /// A hostcall-using legacy module has no valid ABI custom section.
     MissingAbiNegotiation {
@@ -52,6 +89,10 @@ pub enum Error {
     #[error("host operation failed: {0}")]
     /// Host-side operation failed (e.g., discovery RPC).
     Host(String),
+    #[error("timer driver failed to start: {0}")]
+    /// The runtime's timer driver could not start; guest timers would never
+    /// fire, so bootstrap refuses to complete.
+    TimerDriverStart(String),
 }
 
 pub(crate) fn kernel_error(error: selium_kernel::Error) -> AbiError {
